@@ -78,7 +78,15 @@ namespace Brick2Life.Editor
             Transform projectionRoot = EnsureChild(root.transform, "Projection");
 
             ProjectionSimulator projector = EnsureComponent<ProjectionSimulator>(root);
-            EnsureComponent<SimulationProjectedLight>(root);
+            SimulationProjectedLight projectedLight = EnsureComponent<SimulationProjectedLight>(root);
+            SimulationRealProjectorOutput realProjector = EnsureComponent<SimulationRealProjectorOutput>(root);
+            var realProjectorSerialized = new SerializedObject(realProjector);
+            realProjectorSerialized.FindProperty("projectedLight").objectReferenceValue = projectedLight;
+            realProjectorSerialized.ApplyModifiedProperties();
+            SimulationRealProjectorPanel realProjectorPanel = EnsureComponent<SimulationRealProjectorPanel>(root);
+            var realPanelSerialized = new SerializedObject(realProjectorPanel);
+            realPanelSerialized.FindProperty("output").objectReferenceValue = realProjector;
+            realPanelSerialized.ApplyModifiedProperties();
             ConfigureProjection(projector, projectionRoot, projectionMaterial);
 
             SimulationLevelAdapter adapter = EnsureComponent<SimulationLevelAdapter>(root);

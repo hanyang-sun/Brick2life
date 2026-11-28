@@ -53,6 +53,7 @@ namespace Brick2Life.Feedback
         {
             var light = adapter.Projection.GetComponent<SimulationProjectedLight>();
             if (light == null) light = adapter.Projection.gameObject.AddComponent<SimulationProjectedLight>();
+            EnsureRealProjectorComponents(adapter.Projection.gameObject);
             monitor.UseProjectedLight(light);
             VisionConnected = true;
             Session = monitor.Session;
@@ -74,6 +75,7 @@ namespace Brick2Life.Feedback
 
         private void ConnectStandalone()
         {
+            EnsureRealProjectorComponents(adapter.Projection.gameObject);
             string calibration = string.IsNullOrWhiteSpace(calibrationId) ? "brick2life-simulation" : calibrationId;
             Session = new BoardSyncSession(board.Definition, calibration);
             adapter.Bind(Session);
@@ -99,6 +101,15 @@ namespace Brick2Life.Feedback
         {
             try { adapter.Apply(update); }
             catch (Exception error) { Debug.LogError("任务 C 处理识别确认失败：" + error, this); }
+        }
+
+        private static void EnsureRealProjectorComponents(GameObject owner)
+        {
+            if (owner == null) return;
+            if (owner.GetComponent<SimulationRealProjectorOutput>() == null)
+                owner.AddComponent<SimulationRealProjectorOutput>();
+            if (owner.GetComponent<SimulationRealProjectorPanel>() == null)
+                owner.AddComponent<SimulationRealProjectorPanel>();
         }
 
         // Task B integration point: confirm an observation, then hand the update to the adapter.

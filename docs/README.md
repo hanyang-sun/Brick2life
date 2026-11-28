@@ -10,6 +10,7 @@
 | [B 识别手册](task-b-recognition-guide.md) | 两种模式、固定采样、颜色恢复、稳定确认及限制 |
 | [C 反馈手册](task-c-feedback-guide.md) | 关卡映射、投影生成、安装与验收入口 |
 | [固定投影仪](physical-projector-guide.md) | 表面光路、识别输入、参数及暂停操作 |
+| [真实投影设备输出](real-projector-output-guide.md) | 扩展第二屏输出、四角单应性校准与编辑/Player 双模式操作 |
 | [投影贴合](projection-alignment-guide.md) | 已实现的几何校正、图像测量和硬件边界 |
 | [实时编辑](live-battle-editing-guide.md) | 新确认布局、局部敌人脱离和全局堵路回退 |
 | [系统目标玩法](generated-defense-round-guide.md) | 核心、多个入口、建造与重试规则 |
