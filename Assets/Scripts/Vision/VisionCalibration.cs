@@ -43,18 +43,24 @@ namespace Brick2Life.Vision
         public const double DefaultSurfaceY = 1;
         public const double DefaultInset = 0.45;
         public const int DefaultSamplesPerAxis = 3;
+        public const double DefaultBrickColorTolerance = 0.35;
 
         public string CalibrationId { get; }
         public RgbColor Background { get; }
+        public bool BackgroundCalibrated { get; }
+        public double BrickColorTolerance { get; }
         public double SurfaceY { get; }
         public double Inset { get; }
         public int SamplesPerAxis { get; }
         public IReadOnlyList<ColorSwatch> Colors { get; }
 
         public VisionCalibration(string calibrationId, RgbColor background, IEnumerable<ColorSwatch> colors,
-            double surfaceY = DefaultSurfaceY, double inset = DefaultInset, int samplesPerAxis = DefaultSamplesPerAxis)
+            double surfaceY = DefaultSurfaceY, double inset = DefaultInset, int samplesPerAxis = DefaultSamplesPerAxis,
+            bool backgroundCalibrated = false, double brickColorTolerance = DefaultBrickColorTolerance)
         {
             if (string.IsNullOrWhiteSpace(calibrationId)) throw new ArgumentException("Calibration ID is required.", nameof(calibrationId));
+            if (!(brickColorTolerance > 0 && brickColorTolerance <= Math.Sqrt(3)))
+                throw new ArgumentOutOfRangeException(nameof(brickColorTolerance));
             CameraProjection.CheckSampleLayout(surfaceY, inset, samplesPerAxis);
             var owned = new List<ColorSwatch>();
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -66,6 +72,8 @@ namespace Brick2Life.Vision
                 }
             if (owned.Count == 0) throw new ArgumentException("At least one brick color is required.", nameof(colors));
             CalibrationId = calibrationId; Background = background; SurfaceY = surfaceY; Inset = inset; SamplesPerAxis = samplesPerAxis;
+            BackgroundCalibrated = backgroundCalibrated;
+            BrickColorTolerance = brickColorTolerance;
             Colors = new ReadOnlyCollection<ColorSwatch>(owned);
         }
     }

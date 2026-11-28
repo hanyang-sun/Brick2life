@@ -54,7 +54,7 @@ namespace Brick2Life.Feedback
         public long ShotSequence { get; private set; }
         public bool PendingStart => pendingVision != null && !pendingResume;
         public bool PendingResume => pendingVision != null && pendingResume;
-        public bool PauseRecognitionMode => visionMonitor != null && !visionMonitor.CompensatingProjection;
+        public bool PauseRecognitionMode => visionMonitor != null && visionMonitor.RequiresProjectionBlanking;
         public bool IsPaused => (State != null && State.Paused) || (visionMonitor != null && visionMonitor.RecognitionPaused);
         public bool Running => Battle != null && !Battle.State.Finished && Battle.State.Phase != BattlePhase.Ready;
         public string LastMessage { get; private set; } = "先点“点棋盘选入口”，再点棋盘上的空格";
@@ -258,12 +258,18 @@ namespace Brick2Life.Feedback
         {
             if (Running || PendingStart || PendingResume) return false;
             var vision = FindFirstObjectByType<SimulationVisionMonitor>();
+            if (vision != null && vision.UsingPhysicalCamera && (!vision.Automatic || !vision.CanCapture))
+            {
+                LastMessage = "请先连接并标定实体摄像头。";
+                if (panel != null) panel.Refresh(this);
+                return false;
+            }
             if (vision != null && vision.isActiveAndEnabled && vision.Automatic && vision.Session != null)
             {
                 pendingVision = vision;
                 pendingResume = false;
                 pendingSession = vision.Session;
-                if (!vision.CompensatingProjection) vision.SetRecognitionPaused(true);
+                if (vision.RequiresProjectionBlanking) vision.SetRecognitionPaused(true);
                 pendingConfirmation = vision.RequestFreshConfirmation();
                 pendingSeconds = 0;
                 LastMessage = "等待任务 B 从新采集的 RGB 确认布局，确认后自动开始…";

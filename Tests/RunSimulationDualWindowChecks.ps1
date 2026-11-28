@@ -1,5 +1,5 @@
 param([string]$UnityPath = 'D:\Unity\Editor\6000.3.24f1\Editor\Unity.exe', [string]$ValidationProject,
-    [ValidateSet('SimulationDualWindowChecks','GeneratedDefenseRoundChecks','LiveProjectionRefreshChecks','PauseRecognitionChecks','PhysicalProjectorChecks')]
+    [ValidateSet('SimulationDualWindowChecks','GeneratedDefenseRoundChecks','LiveProjectionRefreshChecks','PauseRecognitionChecks','PhysicalProjectorChecks','PhysicalBoardLoopChecks')]
     [string]$CheckClass = 'SimulationDualWindowChecks')
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -32,6 +32,9 @@ Copy-Item -LiteralPath $pauseChecks -Destination (Join-Path $runPath 'Assets\Edi
 $physicalChecks = Join-Path $PSScriptRoot 'Unity\PhysicalProjectorChecks.cs'
 if (Test-Path -LiteralPath $physicalChecks) {
     Copy-Item -LiteralPath $physicalChecks -Destination (Join-Path $runPath 'Assets\Editor\PhysicalProjectorChecks.cs') -Force
+}
+if ($CheckClass -eq 'PhysicalBoardLoopChecks') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Unity\PhysicalBoardLoopChecks.cs') -Destination (Join-Path $runPath 'Assets\Editor\PhysicalBoardLoopChecks.cs') -Force
 }
 foreach ($file in @('ProjectVersion.txt','ProjectSettings.asset','QualitySettings.asset','GraphicsSettings.asset','TagManager.asset','InputManager.asset')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot ('ProjectSettings\' + $file)) -Destination (Join-Path $runPath ('ProjectSettings\' + $file)) -Force

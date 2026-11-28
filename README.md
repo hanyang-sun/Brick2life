@@ -37,6 +37,8 @@ git clone https://github.com/hanyang-sun/Brick2life.git Brick2Life
 
 投影通过固定虚拟投影仪照到表面，复用原图案与动画，加入物体本色反射和投影方向的遮挡。内容按已确认的单层布局放在目标表面，并从投影仪视角生成预校正输出，减少积木顶面的高度偏移；固定校准图片仍按普通幻灯片投射。搭建视图仍无投影，展示与顶置 RGB 看到表面投影光。参数、调用链与当前近似边界见 [固定投影仪仿真](docs/physical-projector-guide.md)。
 
+Windows 实机联调可在右上角打开「USB 相机」，用真实棋盘驱动 Unity 内的塔防关卡和显示。标定和操作步骤见 [实体相机接入指南](docs/physical-board-quickstart.md)。
+
 ## 采集数据
 
 编辑器输出到根目录 `SimulationCaptures/`；Player 输出到 `Application.persistentDataPath/SimulationCaptures/`。每次写入同名 PNG/JSON，JSON 最后发布，包含全部 100 格、帧 ID、布局版本、棋盘四角、相机与光照配置。JSON 顶层 schema 3、相机 schema 1、光照 schema 2 保持兼容。

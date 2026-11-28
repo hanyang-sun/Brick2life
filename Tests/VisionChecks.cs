@@ -17,6 +17,8 @@ internal static class VisionChecks
         }
         CheckProjection(Check);
         CheckRecognition(Check);
+        CheckCalibratedBackground(Check);
+        CheckWiderBrickColors(Check);
         CheckUnknownColor(Check);
         CheckPipeline(Check);
         CheckTemporalConfirmation(Check);
@@ -71,6 +73,56 @@ internal static class VisionChecks
         check(observation.Accepted, "An unknown color rejected the whole frame.");
         check(observation.Cells[definition.Index(2, 2)].State.Occupancy == Occupancy.Unknown, "Uncalibrated purple was forced into the palette.");
         check(observation.Cells[definition.Index(0, 0)].State.Occupancy == Occupancy.Empty, "A distant empty cell became occupied.");
+    }
+
+    private static void CheckCalibratedBackground(Action<bool, string> check)
+    {
+        BoardDefinition definition = Board();
+        CameraProjection camera = Nadir(320, 320);
+        var red = new RgbColor(200, 30, 30);
+        var green = new RgbColor(32, 200, 48);
+        var board = new RgbColor(80, 200, 60);
+        var swatches = new[] { new ColorSwatch("red", red), new ColorSwatch("green", green) };
+        var legacy = new VisionCalibration("legacy", board, swatches);
+        var calibrated = new VisionCalibration("board-color", board, swatches, backgroundCalibrated: true);
+        RgbImage image = Paint(camera, definition, calibrated, (1, 0, green), (2, 0, red),
+            (3, 0, new RgbColor(56, 200, 54)), (4, 0, Scale(board, 0.5)), (5, 0, new RgbColor(170, 170, 170)));
+        var previous = Recognize(definition, legacy, camera, image, "legacy-color");
+        var result = Recognize(definition, calibrated, camera, image, "board-color");
+        check(previous.Cells[definition.Index(0, 0)].State.ColorId == "green", "Fixture should reproduce false occupancy before board calibration.");
+        check(result.Cells[definition.Index(0, 0)].State.Occupancy == Occupancy.Empty &&
+            result.Cells[definition.Index(4, 0)].State.Occupancy == Occupancy.Empty, "Measured board color should stay empty, including under weaker light.");
+        check(result.Cells[definition.Index(1, 0)].State.ColorId == "green" &&
+            result.Cells[definition.Index(2, 0)].State.ColorId == "red", "Board calibration must still identify both brick colors.");
+        check(result.Cells[definition.Index(3, 0)].State.Occupancy == Occupancy.Unknown &&
+            result.Cells[definition.Index(5, 0)].State.Occupancy == Occupancy.Unknown, "Ambiguous or unrelated samples must remain unknown.");
+        check(FixedGridRecognizer.CanSeparateBackground(board, swatches) &&
+            !FixedGridRecognizer.CanSeparateBackground(green, swatches), "A board identical to a brick tone must be rejected as a calibration.");
+    }
+
+    private static void CheckWiderBrickColors(Action<bool, string> check)
+    {
+        BoardDefinition definition = Board();
+        CameraProjection camera = Nadir(320, 320);
+        var background = new RgbColor(168, 170, 172);
+        var swatches = new[] { new ColorSwatch("red", new RgbColor(200, 30, 30)),
+            new ColorSwatch("green", new RgbColor(32, 200, 48)) };
+        var strict = new VisionCalibration("strict", background, swatches, backgroundCalibrated: true);
+        var wider = new VisionCalibration("usb", background, swatches, backgroundCalibrated: true, brickColorTolerance: 0.55);
+        RgbImage image = Paint(camera, definition, wider, (1, 0, new RgbColor(205, 115, 90)),
+            (2, 0, new RgbColor(43, 90, 49)), (3, 0, new RgbColor(108, 200, 118)),
+            (4, 0, new RgbColor(156, 161, 88)), (5, 0, new RgbColor(185, 35, 185)));
+        var previous = Recognize(definition, strict, camera, image, "strict");
+        var result = Recognize(definition, wider, camera, image, "usb");
+
+        check(previous.Cells[definition.Index(1, 0)].State.Occupancy == Occupancy.Unknown &&
+            previous.Cells[definition.Index(2, 0)].State.Occupancy == Occupancy.Unknown, "Original range should reject both shifted brick colors.");
+        check(result.Cells[definition.Index(1, 0)].State.ColorId == "red" &&
+            result.Cells[definition.Index(2, 0)].State.ColorId == "green", "USB tolerance should accept shifted red and green samples.");
+        check(result.Cells[definition.Index(0, 0)].State.Occupancy == Occupancy.Empty &&
+            result.Cells[definition.Index(4, 0)].State.Occupancy == Occupancy.Unknown, "Only brick color tolerance should widen.");
+        check(result.Cells[definition.Index(3, 0)].State.Occupancy == Occupancy.Unknown &&
+            result.Cells[definition.Index(5, 0)].State.Occupancy == Occupancy.Unknown, "Ambiguous and unrelated colors must remain unknown.");
     }
 
     private static void CheckPipeline(Action<bool, string> check)

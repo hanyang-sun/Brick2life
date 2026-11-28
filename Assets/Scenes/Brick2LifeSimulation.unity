@@ -2616,6 +2616,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: Brick2Life.Simulation::Brick2Life.Simulation.SimulationWorkspaceCamera
   padding: 1.1
   minimumSize: 7.1
+  board: {fileID: 920000001}
 --- !u!81 &1087626021
 AudioListener:
   m_ObjectHideFlags: 0
@@ -3334,6 +3335,7 @@ GameObject:
   - component: {fileID: 1480744934}
   - component: {fileID: 1480744933}
   - component: {fileID: 1480744932}
+  - component: {fileID: 1480744999}
   m_Layer: 0
   m_Name: SimulationFeedback
   m_TagString: Untagged
@@ -3341,6 +3343,19 @@ GameObject:
   m_NavMeshLayer: 0
   m_StaticEditorFlags: 0
   m_IsActive: 1
+--- !u!114 &1480744999
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1480744931}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: bfa76a1f3e5a477a815fa2a7586fb372, type: 3}
+  m_Name:
+  m_EditorClassIdentifier: Brick2Life.Feedback::Brick2Life.Feedback.PhysicalBoardRig
+  cameraName: USB Camera
 --- !u!114 &1480744932
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -4255,9 +4270,6 @@ MonoBehaviour:
   root: {fileID: 1730692417}
   projectionLayerName: Brick2LifeProjection
   fallbackLayer: 31
-  arrowsPerRoute: 7
-  arrowSize: 0.34
-  arrowSpeed: 1.6
   flashSeconds: 0.18
   rippleSeconds: 0.5
 --- !u!1 &1835982914

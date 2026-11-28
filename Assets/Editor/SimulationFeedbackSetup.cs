@@ -79,6 +79,7 @@ namespace Brick2Life.Editor
 
             ProjectionSimulator projector = EnsureComponent<ProjectionSimulator>(root);
             EnsureComponent<SimulationProjectedLight>(root);
+            EnsureComponent<PhysicalBoardRig>(root);
             ConfigureProjection(projector, projectionRoot, projectionMaterial);
 
             SimulationLevelAdapter adapter = EnsureComponent<SimulationLevelAdapter>(root);

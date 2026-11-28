@@ -12,7 +12,7 @@ namespace Brick2Life.Vision
         private const double EmptySaturation = 0.16;
         // Normalized-RGB distance: a bright or shadowed top keeps its chromaticity, while hue alone drifts
         // toward blue for shaded red under this ambient light.
-        private const double MaximumColorDistance = 0.35;
+        private const double MaximumBackgroundDistance = 0.35;
         private const double MinimumColorMargin = 0.12;
         private const double DecisionFraction = 0.58;
 
@@ -49,14 +49,15 @@ namespace Brick2Life.Vision
             for (int i = 0; i < palette.Length; i++)
             {
                 ColorSwatch swatch = calibration.Colors[i];
-                palette[i] = Swatch.FromRgb(swatch.Id, swatch.Value.R / 255.0, swatch.Value.G / 255.0, swatch.Value.B / 255.0);
+                palette[i] = Swatch.FromRgb(swatch.Id, swatch.Value);
             }
+            Swatch background = calibration.BackgroundCalibrated ? Swatch.FromRgb(null, calibration.Background) : null;
 
             var cells = new ObservedCell[definition.CellCount];
             int unseen = 0;
             for (int index = 0; index < cells.Length; index++)
             {
-                cells[index] = ClassifyCell(image, samples[index], palette, out bool sawBoard);
+                cells[index] = ClassifyCell(image, samples[index], palette, background, calibration.BrickColorTolerance, out bool sawBoard);
                 if (!sawBoard) unseen++;
             }
             if (unseen > definition.CellCount / 2)
@@ -64,7 +65,16 @@ namespace Brick2Life.Vision
             return new FrameObservation(definition, frameId, sessionId, sequence, capturedAtUtc, calibration.CalibrationId, cells);
         }
 
-        private static ObservedCell ClassifyCell(RgbImage image, GridSample[] samples, Swatch[] palette, out bool sawBoard)
+        public static bool CanSeparateBackground(RgbColor background, IReadOnlyList<ColorSwatch> colors)
+        {
+            Swatch reference = Swatch.FromRgb(null, background);
+            foreach (ColorSwatch color in colors)
+                if (reference.Distance(Swatch.FromRgb(color.Id, color.Value)) < MinimumColorMargin) return false;
+            return true;
+        }
+
+        private static ObservedCell ClassifyCell(RgbImage image, GridSample[] samples, Swatch[] palette, Swatch background,
+            double brickColorTolerance, out bool sawBoard)
         {
             sawBoard = false;
             if (samples == null || samples.Length == 0)
@@ -75,7 +85,7 @@ namespace Brick2Life.Vision
             {
                 if (!sample.InFront || !image.TryRead(sample.PixelX, sample.PixelY, out byte r, out byte g, out byte b)) continue;
                 inside++;
-                int color = ClassifyPixel(r, g, b, palette);
+                int color = ClassifyPixel(r, g, b, palette, background, brickColorTolerance);
                 if (color >= 0) votes[color]++;
                 else if (color == -1) empty++;
                 else unknown++;
@@ -95,25 +105,26 @@ namespace Brick2Life.Vision
         }
 
         // -1 empty, -2 unknown, otherwise palette index.
-        private static int ClassifyPixel(byte r, byte g, byte b, Swatch[] palette)
+        private static int ClassifyPixel(byte r, byte g, byte b, Swatch[] palette, Swatch background, double brickColorTolerance)
         {
             double red = r / 255.0, green = g / 255.0, blue = b / 255.0;
             double brightness = Math.Max(red, Math.Max(green, blue));
             double min = Math.Min(red, Math.Min(green, blue));
             if (brightness < MinimumBrightness) return -2;
-            if (brightness <= 0 || (brightness - min) / brightness < EmptySaturation) return -1;
+            if (background == null && (brightness - min) / brightness < EmptySaturation) return -1;
             // Chromaticity only: dividing by the brightest channel removes white-light scaling.
             double nr = red / brightness, ng = green / brightness, nb = blue / brightness;
-            int best = -1, second = -1;
-            double bestDistance = double.MaxValue, secondDistance = double.MaxValue;
+            int best = -1;
+            double bestDistance = background == null ? double.PositiveInfinity : background.Distance(nr, ng, nb);
+            double secondDistance = double.PositiveInfinity;
             for (int i = 0; i < palette.Length; i++)
             {
                 double distance = palette[i].Distance(nr, ng, nb);
-                if (distance < bestDistance) { secondDistance = bestDistance; second = best; bestDistance = distance; best = i; }
-                else if (distance < secondDistance) { secondDistance = distance; second = i; }
+                if (distance < bestDistance) { secondDistance = bestDistance; bestDistance = distance; best = i; }
+                else if (distance < secondDistance) secondDistance = distance;
             }
-            if (best < 0 || bestDistance > MaximumColorDistance) return -2;
-            if (second >= 0 && secondDistance - bestDistance < MinimumColorMargin) return -2;
+            double tolerance = best < 0 ? MaximumBackgroundDistance : brickColorTolerance;
+            if (bestDistance > tolerance || secondDistance - bestDistance < MinimumColorMargin) return -2;
             return best;
         }
 
@@ -131,12 +142,13 @@ namespace Brick2Life.Vision
             {
                 Id = id; this.red = red; this.green = green; this.blue = blue;
             }
-            public static Swatch FromRgb(string id, double red, double green, double blue)
+            public static Swatch FromRgb(string id, RgbColor color)
             {
-                double max = Math.Max(red, Math.Max(green, blue));
+                double max = Math.Max(color.R, Math.Max(color.G, color.B));
                 if (max <= 0) return new Swatch(id, 0, 0, 0);
-                return new Swatch(id, red / max, green / max, blue / max);
+                return new Swatch(id, color.R / max, color.G / max, color.B / max);
             }
+            public double Distance(Swatch other) => Distance(other.red, other.green, other.blue);
             public double Distance(double r, double g, double b)
             {
                 double dr = r - red, dg = g - green, db = b - blue;
