@@ -1,5 +1,5 @@
 param([string]$UnityPath = 'D:\Unity\Editor\6000.3.24f1\Editor\Unity.exe', [string]$ValidationProject,
-    [ValidateSet('SimulationDualWindowChecks','GeneratedDefenseRoundChecks','LiveProjectionRefreshChecks','PauseRecognitionChecks','PhysicalProjectorChecks')]
+    [ValidateSet('SimulationDualWindowChecks','GeneratedDefenseRoundChecks','LiveProjectionRefreshChecks','PauseRecognitionChecks','PhysicalProjectorChecks','RealProjectorOutputChecks')]
     [string]$CheckClass = 'SimulationDualWindowChecks')
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -15,7 +15,7 @@ foreach ($folder in @('Scripts\Core','Scripts\Application','Scripts\Vision','Scr
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
     Copy-Item -Path (Join-Path $repoRoot ('Assets\' + $folder + '\*')) -Destination $destination -Recurse -Force
 }
-foreach ($file in @('SimulationProjectionPreview.cs','SimulationProjectionWindow.cs','SimulationDualWindowSession.cs','SimulationFeedbackSetup.cs')) {
+foreach ($file in @('SimulationProjectionPreview.cs','SimulationProjectionWindow.cs','SimulationDualWindowSession.cs','SimulationFeedbackSetup.cs','WindowsDisplayEnumerator.cs','SimulationRealProjectorWindow.cs')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot ('Assets\Editor\' + $file)) -Destination (Join-Path $runPath ('Assets\Editor\' + $file)) -Force
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Unity\SimulationDualWindowChecks.cs') -Destination (Join-Path $runPath 'Assets\Editor\SimulationDualWindowChecks.cs') -Force
@@ -32,6 +32,10 @@ Copy-Item -LiteralPath $pauseChecks -Destination (Join-Path $runPath 'Assets\Edi
 $physicalChecks = Join-Path $PSScriptRoot 'Unity\PhysicalProjectorChecks.cs'
 if (Test-Path -LiteralPath $physicalChecks) {
     Copy-Item -LiteralPath $physicalChecks -Destination (Join-Path $runPath 'Assets\Editor\PhysicalProjectorChecks.cs') -Force
+}
+$realProjectorChecks = Join-Path $PSScriptRoot 'Unity\RealProjectorOutputChecks.cs'
+if (Test-Path -LiteralPath $realProjectorChecks) {
+    Copy-Item -LiteralPath $realProjectorChecks -Destination (Join-Path $runPath 'Assets\Editor\RealProjectorOutputChecks.cs') -Force
 }
 foreach ($file in @('ProjectVersion.txt','ProjectSettings.asset','QualitySettings.asset','GraphicsSettings.asset','TagManager.asset','InputManager.asset')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot ('ProjectSettings\' + $file)) -Destination (Join-Path $runPath ('ProjectSettings\' + $file)) -Force
