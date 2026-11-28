@@ -36,6 +36,7 @@ namespace Brick2Life.Feedback
         private ProjectionResponseCalibration responseCalibration;
         private Camera observationCamera;
         private int observedFrame = -1;
+        private int lastContentRenderFrame = -1;
         private readonly Dictionary<Camera, bool> views = new Dictionary<Camera, bool>();
         private readonly Dictionary<Camera, ViewFrame> frames = new Dictionary<Camera, ViewFrame>();
         private readonly List<MeshRenderer> receivers = new List<MeshRenderer>();
@@ -58,8 +59,68 @@ namespace Brick2Life.Feedback
         public Vector3 ProjectorAngles { get => projectorAngles; set => projectorAngles = value; }
         public Texture CalibrationPattern { get; set; }
         public RenderTexture OutputTexture => output;
+        public int OutputResolution { get => outputResolution; set => outputResolution = Mathf.Clamp(value, 128, 2048); }
         public float LightStrength { get => lightStrength; set => lightStrength = Mathf.Clamp(value, 0, 4); }
         public float BlackLevel { get => blackLevel; set => blackLevel = Mathf.Clamp(value, 0, 0.05f); }
+
+        /// <summary>
+        /// Renders (at most once per frame if already current) and returns the projector output texture
+        /// for external real-projector displays, returning black when suppressed or unconfirmed.
+        /// </summary>
+        public Texture RenderOutputForExternalDisplay()
+        {
+            if (!isActiveAndEnabled) return Texture2D.blackTexture;
+            EnsureResources();
+            if (source == null || !source.IsVisible || ProjectionCaptureGate.IsSuppressed)
+                return Texture2D.blackTexture;
+            if (CalibrationPattern != null) return CalibrationPattern;
+            if (source.LastPlan == null) return Texture2D.blackTexture;
+            if (lastContentRenderFrame != Time.frameCount || output == null || !output.IsCreated())
+                RenderContentToOutput();
+            return output != null ? (Texture)output : Texture2D.blackTexture;
+        }
+
+        /// <summary>Computes the normalized UV rect occupied by the 10x10 board plane (y=0) in OutputTexture.</summary>
+        public bool TryGetBoardUvRect(out Rect uvRect, float boardWidth = 10f, float boardHeight = 10f)
+        {
+            uvRect = new Rect(0, 0, 1, 1);
+            if (!isActiveAndEnabled) return false;
+            EnsureResources();
+            if (contentCamera == null) return false;
+            Vector3 c00 = contentCamera.WorldToViewportPoint(new Vector3(0, 0, 0));
+            Vector3 c10 = contentCamera.WorldToViewportPoint(new Vector3(boardWidth, 0, 0));
+            Vector3 c11 = contentCamera.WorldToViewportPoint(new Vector3(boardWidth, 0, boardHeight));
+            Vector3 c01 = contentCamera.WorldToViewportPoint(new Vector3(0, 0, boardHeight));
+            if (c00.z <= 0 || c10.z <= 0 || c11.z <= 0 || c01.z <= 0) return false;
+            float minX = Mathf.Clamp01(Mathf.Min(Mathf.Min(c00.x, c10.x), Mathf.Min(c11.x, c01.x)));
+            float maxX = Mathf.Clamp01(Mathf.Max(Mathf.Max(c00.x, c10.x), Mathf.Max(c11.x, c01.x)));
+            float minY = Mathf.Clamp01(Mathf.Min(Mathf.Min(c00.y, c10.y), Mathf.Min(c11.y, c01.y)));
+            float maxY = Mathf.Clamp01(Mathf.Max(Mathf.Max(c00.y, c10.y), Mathf.Max(c11.y, c01.y)));
+            if (maxX - minX < 0.05f || maxY - minY < 0.05f) return false;
+            uvRect = Rect.MinMaxRect(minX, minY, maxX, maxY);
+            return true;
+        }
+
+        private void RenderContentToOutput()
+        {
+            renderingContent = true;
+            contentRenderers.Clear();
+            if (source.MarksRoot != null) contentRenderers.AddRange(source.MarksRoot.GetComponentsInChildren<Renderer>());
+            var overlay = GetComponentInChildren<SimulationBattleOverlay>();
+            if (overlay != null && overlay.MarksRoot != null) contentRenderers.AddRange(overlay.MarksRoot.GetComponentsInChildren<Renderer>());
+            try
+            {
+                foreach (Renderer renderer in contentRenderers) renderer.forceRenderingOff = false;
+                contentCamera.targetTexture = output;
+                contentCamera.Render();
+                lastContentRenderFrame = Time.frameCount;
+            }
+            finally
+            {
+                foreach (Renderer renderer in contentRenderers) if (renderer != null) renderer.forceRenderingOff = true;
+                renderingContent = false;
+            }
+        }
 
         public void SetViewEnabled(Camera camera, bool value) { if (camera != null) views[camera] = value; }
         public void ReleaseView(Camera camera)
@@ -144,23 +205,7 @@ namespace Brick2Life.Feedback
                 if ((registered && !enabledForView) || source == null || !source.IsVisible || ProjectionCaptureGate.IsSuppressed) return;
                 if (CalibrationPattern == null && source.LastPlan == null) return;
                 if (CalibrationPattern == null)
-                {
-                    renderingContent = true;
-                    contentRenderers.Clear();
-                    if (source.MarksRoot != null) contentRenderers.AddRange(source.MarksRoot.GetComponentsInChildren<Renderer>());
-                    var overlay = GetComponentInChildren<SimulationBattleOverlay>();
-                    if (overlay != null && overlay.MarksRoot != null) contentRenderers.AddRange(overlay.MarksRoot.GetComponentsInChildren<Renderer>());
-                    try
-                    {
-                        foreach (Renderer renderer in contentRenderers) renderer.forceRenderingOff = false;
-                        contentCamera.targetTexture = output; contentCamera.Render();
-                    }
-                    finally
-                    {
-                        foreach (Renderer renderer in contentRenderers) if (renderer != null) renderer.forceRenderingOff = true;
-                        renderingContent = false;
-                    }
-                }
+                    RenderContentToOutput();
                 Scene scene = camera.scene.IsValid() ? camera.scene : camera.gameObject.scene;
                 CollectReceivers(scene, camera.cullingMask);
                 Matrix4x4 view = contentCamera.worldToCameraMatrix;
