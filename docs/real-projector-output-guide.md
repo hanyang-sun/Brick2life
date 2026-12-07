@@ -1,16 +1,16 @@
 # 真实投影设备输出与四角校准指南
 
-更新：2026-11-28。适用 Unity 6000.3.24f1（Built-in 渲染管线）、Windows 扩展第二屏模式，同时支持 **Unity 编辑器 Play 模式** 与 **Windows 打包 Player（`Brick2Life.exe`）**。
+更新于 2026-12-07。适用 Unity 6000.3.24f1（Built-in 渲染管线）、Windows 扩展第二屏模式，同时支持 **Unity 编辑器 Play 模式** 与 **Windows 打包 Player（`Brick2Life.exe`）**。
 
 ## 原理与链路
 
-真实投影输出直接复用虚拟投影仪 `SimulationProjectedLight` 生成的黑底纯内容纹理（`OutputTexture`），不再重新绘制场景积木或 UI，并自动与 `ProjectionCaptureGate` 同步：
+真实投影输出复用 `SimulationProjectedLight` 的投影内容，并与 `ProjectionCaptureGate` 同步。启用顶面补偿后，实机画面会用镜头实测位置单独渲染底板和积木顶面的图案。
 
 ```text
 确认布局 / 战斗动画
-  → SimulationProjectedLight.RenderOutputForExternalDisplay()（黑底纯投影内容）
-  → SimulationRealProjectorOutput（3×3 逆单应性矩阵 + 方向变换 + 10×10 对齐网格）
-  → ProjectorWarpOutput.shader（四边外纯黑无杂散光）
+  → SimulationProjectedLight（黑底纯投影内容，可按真实镜头位置渲染）
+  → SimulationRealProjectorOutput（底板四角映射、方向变换与 10×10 对齐网格）
+  → ProjectorWarpOutput.shader（合成投影内容与校准辅助图案）
   → 编辑器 Play 模式：SimulationRealProjectorWindow（无边框全屏到扩展屏）
   → Windows Player：Display.displays[1] 专用相机全屏输出
 ```
@@ -41,7 +41,16 @@
 2. 运行 `Brick2Life.exe` 时，若 Windows 已处于扩展双屏模式，程序会自动激活 `Display 2` 并全屏输出黑底投影画面；主屏保持编辑、识别与控制面板。
 3. 如接入了多块外接屏，可在 `真实投影 · F9` 面板中点击 `目标：屏 2` 切换目标显示器。
 
-## 四角对齐与快捷键
+## 使用相机四角自动对齐
+
+1. 在「USB 相机」中完成并保存相机标定。相机保持启用。清空实体棋盘，保持相机、投影仪和棋盘固定。
+2. 在 `F9` 面板开启输出并在扩展屏全屏显示，确保原始投影光能覆盖整个棋盘。点击 **「使用相机四角对齐」**。
+3. 等待 34 幅黑白测试图案采集完毕。程序对黑白参考连续取帧，逐幅条纹使用三帧的中值，再用相机四角确定底板。中心点通过复核后自动应用并保存到现有校准 JSON。
+4. 可打开 10×10 网格核对四角和内部格线。若提示明暗不足，面板会显示五个采样区域各自的灰度差。只有局部偏低时优先查该处覆盖和底板反光，普遍偏低时可降低环境光或在「设备驱动参数」中锁定曝光。校准期间暂停积木识别，可用同一按钮取消。
+
+这套映射适用于棋盘底板平面。校准前关闭投影仪的自动梯形和自动避障，以保持实际投影坐标稳定。相机视角改变后，先更新相机标定再执行投影对齐。
+
+## 手动四角微调与快捷键
 
 按下 **`F10`**（或在面板点 **`校准：开`**）进入对齐校准模式，投影画面会叠加 10×10 棋盘网格、白色外框、绿色左下原点 `(0,0)` L 型角标与 4 个角点标记：
 
@@ -62,9 +71,20 @@
 3. 拖动或微调 4 个角点，使白色外框与 10×10 网格严格落到真实底板格线上。
 4. 点击 **`保存校准`**，关闭 **`仅网格`** 与 **`校准模式`**，即可开始实时交互投影。
 
+## 补偿 2 cm 积木顶面的偏移
+
+1. 固定投影仪和棋盘，先在空底板上完成四角标定。按 `F9`，打开 **镜头位置 / 顶面补偿**。
+2. 测量镜头中心到棋盘面的垂直高度，以及镜头在棋盘面上的垂足到棋盘中心的水平距离，均用厘米填写。
+3. 输入投影光轴相对竖直向下的角度。直向下填 `0°`。输入从棋盘中心指向镜头垂足的方位角，以底板网格的原点为基准，沿原点到右下角为 `0°`，沿原点到左上角为 `90°`，反向分别为 `180°` 和 `270°`。
+4. 棋盘外边长默认 `20 cm`，有实际格距或留边差异时，填写四角标定所覆盖的 10×10 正方形边长。点击 **应用补偿** 后会切到 10×10 棋盘范围。关闭 **仅网格** 后，在靠近棋盘中心和边缘各摆一块积木，观察图案是否落在顶面中心。
+5. 点击 **保存校准** 保存镜头参数和四角数据。投影仪或棋盘移动后，重新测量和对齐。
+
+底板四角已记录光轴倾斜、画面旋转和镜头偏移对平面的综合影响。实测光心和四角一起确定射向顶面的像素。面板按光轴朝棋盘中心方向倾斜来估算落点距棋盘中心的距离。当前补偿使用水平底板与单层 2 cm 顶面。
+
 ## 文件与检查
 
 - 纯逻辑单应性模型：`Assets/Scripts/Application/ProjectorWarpCalibration.cs`（检查：`Tests/ProjectorWarpChecks.cs`）
+- 镜头实测参数与表面映射见 `Assets/Scripts/Application/ProjectorMountPose.cs` 和 [编码前检索记录](research/real-projector-pose-github.md)。
 - 投影形变 Shader：`Assets/Resources/ProjectedLight/ProjectorWarpOutput.shader`
 - 运行时输出与多屏激活：`Assets/Scripts/Feedback/SimulationRealProjectorOutput.cs`
 - 运行时控制面板：`Assets/Scripts/Feedback/SimulationRealProjectorPanel.cs`

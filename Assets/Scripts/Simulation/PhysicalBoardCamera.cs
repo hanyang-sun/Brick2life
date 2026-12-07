@@ -26,6 +26,7 @@ namespace Brick2Life.Simulation
         private long readSequence, decodedSequence, rateStartSequence;
         private long consumedSequence;
         private double lastFrameAt = double.NegativeInfinity, rateStartAt;
+        private double recognitionResumeAt;
         private double deliveredFps;
         private int rawWidth, rawHeight, rotation;
         private bool mirrored;
@@ -37,11 +38,13 @@ namespace Brick2Life.Simulation
         public int Width => rotation == 90 || rotation == 270 ? rawHeight : rawWidth;
         public int Height => rotation == 90 || rotation == 270 ? rawWidth : rawHeight;
         public long FrameSequence { get; private set; }
+        public double LatestFrameAt => lastFrameAt;
         public int Rotation => rotation;
         public bool Mirrored => mirrored;
         public bool HasLiveFrame => FrameSequence != 0 && Time.realtimeSinceStartupAsDouble - lastFrameAt < 2;
         public double DeliveredFps => HasLiveFrame ? deliveredFps : 0;
         public VisionCalibration Calibration { get; private set; }
+        public BoardPlaneMap BoardMap { get; private set; }
         public bool Ready => Calibration != null && !formatChanged && HasLiveFrame;
 
         public void Start(string deviceName, int width, int height, int fps)
@@ -96,6 +99,7 @@ namespace Brick2Life.Simulation
                 backgroundCalibrated: background.HasValue, brickColorTolerance: BrickColorTolerance);
             samples = CameraProjection.CreateSamples(definition, calibration, Project);
             Calibration = calibration;
+            BoardMap = map;
             formatChanged = false;
             consumedSequence = FrameSequence;
 
@@ -112,12 +116,18 @@ namespace Brick2Life.Simulation
 
         public void RequireFreshFrame() => consumedSequence = FrameSequence;
 
+        public void DelayRecognition(double seconds)
+        {
+            recognitionResumeAt = Time.realtimeSinceStartupAsDouble + seconds;
+            RequireFreshFrame();
+        }
+
         public bool TryCapture(out RgbImage frame, out GridSample[][] grid, out DateTimeOffset timestamp)
         {
             frame = null;
             grid = null;
             timestamp = default;
-            if (!Ready || FrameSequence == consumedSequence || !Decode()) return false;
+            if (!Ready || lastFrameAt < recognitionResumeAt || FrameSequence == consumedSequence || !Decode()) return false;
             consumedSequence = FrameSequence;
             frame = image;
             grid = samples;

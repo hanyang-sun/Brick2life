@@ -21,6 +21,8 @@ Shader "Hidden/Brick2Life/ProjectorWarpOutput"
             float4 _SourceUvRect; // (minU, minV, sizeU, sizeV)
             float _Gain;
             float _ContentEnabled;
+            float _ScreenAligned;
+            float _ScreenFlipX;
             float _ShowGrid;
             float _GridCells;
             float _ShowCorners;
@@ -52,13 +54,18 @@ Shader "Hidden/Brick2Life/ProjectorWarpOutput"
                 float2 screenUv = i.uv;
                 float3 mapped = mul((float3x3)_InvHomography, float3(screenUv, 1.0));
                 float3 color = float3(0, 0, 0);
+                if (_ContentEnabled > 0.5 && _ScreenAligned > 0.5)
+                {
+                    float2 physicalUv = float2(lerp(screenUv.x, 1.0 - screenUv.x, _ScreenFlipX), screenUv.y);
+                    color = tex2D(_MainTex, physicalUv).rgb * _Gain;
+                }
 
                 if (abs(mapped.z) > 1e-6)
                 {
                     float2 boardUv = mapped.xy / mapped.z;
                     if (boardUv.x >= 0.0 && boardUv.x <= 1.0 && boardUv.y >= 0.0 && boardUv.y <= 1.0)
                     {
-                        if (_ContentEnabled > 0.5)
+                        if (_ContentEnabled > 0.5 && _ScreenAligned < 0.5)
                         {
                             float3 oriented = mul((float3x3)_UvTransform, float3(boardUv, 1.0));
                             float2 oUv = saturate(oriented.xy / max(1e-6, abs(oriented.z)));

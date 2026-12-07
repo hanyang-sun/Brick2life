@@ -23,6 +23,28 @@ internal static class ProjectorWarpChecks
         Check(b2t.TryTransform(new WarpPoint(0.25, 0.75), out WarpPoint t0) && NearPoint(t0, new WarpPoint(0.25, 0.75)),
             "Identity orientation must preserve coordinates.");
 
+        Check(ProjectorMountPose.TryCreate(10, 8, 35, 360, out ProjectorMountPose mount) && mount.AzimuthDegrees == 0,
+            "Mount measurements should accept a wrapped angle.");
+        Check(!ProjectorMountPose.TryCreate(2, 0, 0, 0, out _) &&
+            !ProjectorMountPose.TryCreate(50, -2, 0, 0, out _) &&
+            !ProjectorMountPose.TryCreate(50, 0, 90, 0, out _) &&
+            !ProjectorMountPose.TryCreate(50, 0, 0, double.NaN, out _),
+            "Reject a lens at brick height, negative distance, and invalid angles.");
+        var surfacePoint = new WarpPoint(0.30, 0.30);
+        Check(mount.SurfaceToScreen(Homography3x3.Identity, Homography3x3.Identity, 0).TryTransform(surfacePoint, out WarpPoint floor) &&
+            NearPoint(floor, surfacePoint), "Mount compensation must preserve the calibrated floor mapping.");
+        Check(mount.SurfaceToScreen(Homography3x3.Identity, Homography3x3.Identity, 1).TryTransform(surfacePoint, out WarpPoint brickTop) &&
+            NearPoint(brickTop, new WarpPoint(0.15, 0.25)), "A 2 cm top must follow the measured lens ray.");
+        Check(ProjectorMountPose.TryCreate(10, 8, 35, 90, out ProjectorMountPose sideMount) &&
+            sideMount.SurfaceToScreen(Homography3x3.Identity, Homography3x3.Identity, 1).TryTransform(surfacePoint, out WarpPoint sideTop) &&
+            NearPoint(sideTop, new WarpPoint(0.25, 0.15)), "Rotating the measured offset must rotate the correction.");
+        Check(ProjectorMountPose.TryCreate(10, 8, 35, 0, out ProjectorMountPose widerMount, 40) &&
+            widerMount.SurfaceToScreen(Homography3x3.Identity, Homography3x3.Identity, 1).TryTransform(surfacePoint, out WarpPoint wideTop) &&
+            NearPoint(wideTop, new WarpPoint(0.20, 0.25)), "Board width must scale horizontal measurements only.");
+        var mirror = Homography3x3.CreateUvOrientation(true, false, 0);
+        Check(mount.SurfaceToScreen(Homography3x3.Identity, mirror, 1).TryTransform(surfacePoint, out WarpPoint mirroredTop) &&
+            NearPoint(mirroredTop, new WarpPoint(0.65, 0.25)), "Mirror must preserve the physical direction of the lens offset.");
+
         // 2. Arbitrary keystone trapezoid / perspective quad: exact corner roundtrip
         var bl = new WarpPoint(0.12, 0.08);
         var br = new WarpPoint(0.84, 0.14);
@@ -102,6 +124,61 @@ internal static class ProjectorWarpChecks
         Check(centered.TryPickNearestCorner(new WarpPoint(centered.TopLeft.X + 0.01, centered.TopLeft.Y - 0.01), 0.05, out WarpCorner picked)
             && picked == WarpCorner.TopLeft, "Nearest corner pick should find TopLeft.");
         Check(!centered.TryPickNearestCorner(new WarpPoint(0.5, 0.5), 0.05, out _), "Center point should not match any corner within 0.05.");
+
+        // Physical calibration measures the same plane from two different image spaces.
+        var cameraCorners = new[]
+        {
+            new WarpPoint(0.19, 0.83), new WarpPoint(0.78, 0.90),
+            new WarpPoint(0.85, 0.21), new WarpPoint(0.17, 0.11)
+        };
+        Check(Homography3x3.TryUnitSquareToQuad(cameraCorners[0], cameraCorners[1], cameraCorners[2], cameraCorners[3],
+            out Homography3x3 boardToCamera), "Top-left camera coordinates must fit with inverted vertical orientation.");
+        var cameraProbes = new WarpPoint[ProjectorBoardAlignment.BoardProbes.Count];
+        var screenProbes = new WarpPoint[cameraProbes.Length];
+        for (int i = 0; i < cameraProbes.Length; i++)
+        {
+            WarpPoint boardPoint = ProjectorBoardAlignment.BoardProbes[i];
+            Check(boardToCamera.TryTransform(boardPoint, out cameraProbes[i]) &&
+                forward.TryTransform(boardPoint, out _), "Both devices must see a board probe.");
+            forward.TryTransform(boardPoint, out WarpPoint screenPoint);
+            const int bands = ProjectorBoardAlignment.BandCount;
+            int x = (int)(screenPoint.X * bands), y = (int)(screenPoint.Y * bands);
+            var brightness = new int[ProjectorBoardAlignment.PatternCount];
+            for (int pattern = 0; pattern < brightness.Length; pattern++)
+                brightness[pattern] = ProjectorBoardAlignment.IsWhite(pattern, x, y) ? 200 : 40;
+            Check(ProjectorBoardAlignment.TryDecode(brightness, out screenProbes[i]) &&
+                NearPoint(screenProbes[i], new WarpPoint((x + 0.5) / bands, (y + 0.5) / bands),
+                    1e-9), "Gray code must decode the projected band center.");
+            brightness[3] = brightness[2];
+            Check(!ProjectorBoardAlignment.TryDecode(brightness, out _), "Ambiguous stripe pair must be rejected.");
+        }
+        Check(ProjectorBoardAlignment.TryFit(cameraCorners, cameraProbes, screenProbes, 1.25, out ProjectorWarpConfig autoConfig),
+            "Camera-assisted alignment should fit the known projector quad.");
+        Check(NearPoint(autoConfig.BottomLeft, bl, 0.005) && NearPoint(autoConfig.BottomRight, br, 0.005) &&
+            NearPoint(autoConfig.TopRight, tr, 0.005) && NearPoint(autoConfig.TopLeft, tl, 0.005) &&
+            Near(autoConfig.Gain, 1.25), "Recovered corners must preserve board orientation and brightness.");
+        var outside = (WarpPoint[])cameraCorners.Clone();
+        outside[0] = new WarpPoint(-0.4, 0.99);
+        Check(!ProjectorBoardAlignment.TryFit(outside, cameraProbes, screenProbes, 1, out _),
+            "An uncovered board corner must be rejected.");
+        screenProbes[4] = new WarpPoint(0.8, 0.8);
+        Check(!ProjectorBoardAlignment.TryFit(cameraCorners, cameraProbes, screenProbes, 1, out _),
+            "The independent center must reject a mismatched capture.");
+        Check(!ProjectorBoardAlignment.TryDecode(new int[ProjectorBoardAlignment.PatternCount], out _),
+            "A dark or uncovered sample must not decode.");
+
+        Check(ProjectorBoardAlignment.EvaluateWhiteReference(0.36, 1, 1) == WhiteReferenceStatus.Waiting,
+            "An early frame still showing the black reference must not abort alignment.");
+        Check(ProjectorBoardAlignment.EvaluateWhiteReference(0.56, 3, 34) == WhiteReferenceStatus.Sufficient,
+            "Later fresh frames must allow alignment to continue once all probes see the white image.");
+        Check(ProjectorBoardAlignment.EvaluateWhiteReference(1.60, 18, 2) == WhiteReferenceStatus.Insufficient,
+            "A persistently unlit probe must still stop calibration.");
+        var dimReference = new int[ProjectorBoardAlignment.PatternCount];
+        for (int pattern = 0; pattern < dimReference.Length; pattern++)
+            dimReference[pattern] = ProjectorBoardAlignment.IsWhite(pattern, 85, 147) ? 130 : 115;
+        Check(ProjectorBoardAlignment.TryDecode(dimReference, out WarpPoint dimScreen) &&
+            NearPoint(dimScreen, new WarpPoint(85.5 / 256, 147.5 / 256)),
+            "A modest but consistent response must decode.");
 
         Console.WriteLine($"ProjectorWarpChecks: {passed} assertions passed.");
     }

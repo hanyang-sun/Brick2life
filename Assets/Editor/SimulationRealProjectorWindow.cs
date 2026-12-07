@@ -294,7 +294,8 @@ namespace Brick2Life.Editor
             }
 
             Rect viewport = new Rect(0, topOffset, position.width, Mathf.Max(32, position.height - topOffset));
-            HandleInput(viewport);
+            if (!output.ShowingCameraAlignmentPattern)
+                HandleInput(viewport);
 
             if (Event.current.type == EventType.Repaint)
             {
@@ -305,7 +306,7 @@ namespace Brick2Life.Editor
                 if (resized) output.BlitWarpedOutput(frameTexture, w, h);
                 GUI.DrawTexture(viewport, frameTexture, ScaleMode.StretchToFill, false);
 
-                if (output.CalibrationMode)
+                if (output.CalibrationMode && !output.ShowingCameraAlignmentPattern)
                     DrawCalibrationHints(viewport);
             }
         }

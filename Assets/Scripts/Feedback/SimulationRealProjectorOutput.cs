@@ -3,6 +3,8 @@ using System.IO;
 using Brick2Life.Application;
 using Brick2Life.Simulation;
 using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
 using UnityApp = UnityEngine.Application;
 
 namespace Brick2Life.Feedback
@@ -28,6 +30,8 @@ namespace Brick2Life.Feedback
         [SerializeField] private bool autoLoadCalibration = true;
 
         private ProjectorWarpConfig config = ProjectorWarpConfig.CenteredSquare(1920, 1080);
+        private ProjectorMountPose installationPose;
+        private bool installationPoseEnabled;
         private WarpCorner selectedCorner = WarpCorner.BottomLeft;
         private bool calibrationMode;
         private bool showTestGrid;
@@ -37,6 +41,10 @@ namespace Brick2Life.Feedback
         private BlitCameraHook playerBlitHook;
         private bool draggingPlayerCorner;
         private int activePlayerDisplay = -1;
+        private Texture cameraAlignmentPattern;
+
+        internal double CameraAlignmentPatternShownAt { get; private set; } = double.PositiveInfinity;
+        public bool ShowingCameraAlignmentPattern => cameraAlignmentPattern != null;
 
         public static Action EditorOpenWindowRequested;
         public static Action EditorFullscreenRequested;
@@ -46,6 +54,8 @@ namespace Brick2Life.Feedback
 
         public SimulationProjectedLight ProjectedLight => projectedLight;
         public ProjectorWarpConfig Config => config;
+        public ProjectorMountPose InstallationPose => installationPose;
+        public bool InstallationPoseEnabled => installationPoseEnabled;
         public WarpCorner SelectedCorner
         {
             get => selectedCorner;
@@ -115,13 +125,15 @@ namespace Brick2Life.Feedback
         [Serializable]
         private sealed class CalibrationDto
         {
-            public int version = 1;
+            public int version = 2;
             public float blX, blY, brX = 1, brY, trX = 1, trY = 1, tlX, tlY = 1;
             public bool flipX, flipY;
             public int rotationQuarterTurns;
             public float gain = 1f;
             public bool cropToBoard = true;
             public int outputResolution = 512;
+            public bool installationPoseEnabled;
+            public double lensHeightCm, lensHorizontalCm, lensTiltDegrees, lensAzimuthDegrees, boardWidthCm;
         }
 
         private sealed class BlitCameraHook : MonoBehaviour
@@ -195,6 +207,34 @@ namespace Brick2Life.Feedback
             config = next;
             NotifyChanged();
             return true;
+        }
+
+        public void SetInstallationPose(ProjectorMountPose pose)
+        {
+            installationPose = pose ?? throw new ArgumentNullException(nameof(pose));
+            installationPoseEnabled = true;
+            cropToBoard = true;
+            LastStatusMessage = "已启用 2 cm 积木顶面补偿";
+            NotifyChanged();
+        }
+
+        public void DisableInstallationPose()
+        {
+            installationPoseEnabled = false;
+            LastStatusMessage = "已关闭积木顶面补偿";
+            NotifyChanged();
+        }
+
+        internal void ShowCameraAlignmentPattern(Texture pattern)
+        {
+            cameraAlignmentPattern = pattern;
+            CameraAlignmentPatternShownAt = double.PositiveInfinity;
+        }
+
+        internal void ReportCameraAlignment(string message)
+        {
+            LastStatusMessage = message;
+            NotifyChanged();
         }
 
         public bool TrySetCorner(WarpCorner corner, WarpPoint point)
@@ -286,7 +326,13 @@ namespace Brick2Life.Feedback
                     rotationQuarterTurns = config.RotationQuarterTurns,
                     gain = (float)config.Gain,
                     cropToBoard = cropToBoard,
-                    outputResolution = projectedLight != null ? projectedLight.OutputResolution : 512
+                    outputResolution = projectedLight != null ? projectedLight.OutputResolution : 512,
+                    installationPoseEnabled = installationPoseEnabled,
+                    lensHeightCm = installationPose?.HeightCm ?? 0,
+                    lensHorizontalCm = installationPose?.HorizontalCm ?? 0,
+                    lensTiltDegrees = installationPose?.TiltDegrees ?? 0,
+                    lensAzimuthDegrees = installationPose?.AzimuthDegrees ?? 0,
+                    boardWidthCm = installationPose?.BoardWidthCm ?? 0
                 };
                 File.WriteAllText(path, JsonUtility.ToJson(dto, true));
                 LastStatusMessage = "已保存校准参数";
@@ -331,8 +377,15 @@ namespace Brick2Life.Feedback
                     dto.rotationQuarterTurns,
                     dto.gain <= 0 ? 1.0 : dto.gain);
                 if (!loaded.IsValid) throw new InvalidOperationException("四角坐标不是有效凸四边形。");
+                ProjectorMountPose loadedPose = null;
+                if ((dto.installationPoseEnabled || dto.lensHeightCm != 0) &&
+                    !ProjectorMountPose.TryCreate(dto.lensHeightCm, dto.lensHorizontalCm, dto.lensTiltDegrees, dto.lensAzimuthDegrees,
+                        out loadedPose, dto.boardWidthCm == 0 ? ProjectorMountPose.DefaultBoardWidthCm : dto.boardWidthCm))
+                    throw new InvalidOperationException("投影仪镜头位置参数无效。");
                 config = loaded;
                 cropToBoard = dto.cropToBoard;
+                installationPose = loadedPose;
+                installationPoseEnabled = dto.installationPoseEnabled;
                 if (projectedLight != null && dto.outputResolution >= 128)
                     projectedLight.OutputResolution = dto.outputResolution;
                 LastStatusMessage = "已加载校准参数";
@@ -351,6 +404,15 @@ namespace Brick2Life.Feedback
         /// <summary>Renders the warped projector image (plus optional calibration grid/handles) into destination.</summary>
         public void BlitWarpedOutput(RenderTexture destination, int viewportWidth, int viewportHeight)
         {
+            if (cameraAlignmentPattern != null && isActiveAndEnabled && outputEnabled && !ProjectionCaptureGate.IsSuppressed)
+            {
+                RenderTexture previous = RenderTexture.active;
+                try { Graphics.Blit(cameraAlignmentPattern, destination); }
+                finally { RenderTexture.active = previous; }
+                if (double.IsPositiveInfinity(CameraAlignmentPatternShownAt))
+                    CameraAlignmentPatternShownAt = Time.realtimeSinceStartupAsDouble;
+                return;
+            }
             if (warpMaterial == null)
             {
                 Shader shader = Resources.Load<Shader>(WarpShaderPath);
@@ -372,22 +434,33 @@ namespace Brick2Life.Feedback
             {
                 bool suppressed = ProjectionCaptureGate.IsSuppressed;
                 bool active = isActiveAndEnabled && outputEnabled && !suppressed;
-                Texture sourceTexture = Texture2D.blackTexture;
-                if (active && !gridOnly && projectedLight != null)
-                    sourceTexture = projectedLight.RenderOutputForExternalDisplay();
-                if (sourceTexture == null) sourceTexture = Texture2D.blackTexture;
-
-                if (!config.TryBuildTransforms(out Homography3x3 screenToBoard, out Homography3x3 boardToSourceUv))
+                bool validTransforms = config.TryBuildTransforms(out Homography3x3 screenToBoard, out Homography3x3 boardToSourceUv);
+                if (!validTransforms)
                 {
                     screenToBoard = Homography3x3.Identity;
                     boardToSourceUv = Homography3x3.Identity;
                 }
 
                 Rect sourceRect = new Rect(0, 0, 1, 1);
-                if (cropToBoard && projectedLight != null && projectedLight.CalibrationPattern == null &&
-                    projectedLight.TryGetBoardUvRect(out Rect boardRect))
+                Texture sourceTexture = Texture2D.blackTexture;
+                bool screenAligned = false;
+                bool screenFlipX = false;
+                if (active && !gridOnly && projectedLight != null)
                 {
-                    sourceRect = boardRect;
+                    bool boardContent = cropToBoard && projectedLight.CalibrationPattern == null;
+                    if (installationPoseEnabled && validTransforms && boardContent &&
+                        screenToBoard.TryInvert(out Homography3x3 boardToScreen) &&
+                        boardToSourceUv.TryInvert(out Homography3x3 sourceToBoard))
+                    {
+                        sourceTexture = projectedLight.RenderOutputForPhysicalProjector(installationPose, boardToScreen,
+                            boardToSourceUv, sourceToBoard, Mathf.Max(1, viewportWidth), Mathf.Max(1, viewportHeight), out screenFlipX);
+                        screenAligned = true;
+                    }
+                    else
+                    {
+                        sourceTexture = projectedLight.RenderOutputForExternalDisplay();
+                        if (boardContent && projectedLight.TryGetBoardUvRect(out Rect boardRect)) sourceRect = boardRect;
+                    }
                 }
 
                 float w = Mathf.Max(1, viewportWidth);
@@ -397,6 +470,8 @@ namespace Brick2Life.Feedback
                 warpMaterial.SetVector("_SourceUvRect", new Vector4(sourceRect.x, sourceRect.y, sourceRect.width, sourceRect.height));
                 warpMaterial.SetFloat("_Gain", (float)config.Gain);
                 warpMaterial.SetFloat("_ContentEnabled", active && !gridOnly ? 1f : 0f);
+                warpMaterial.SetFloat("_ScreenAligned", screenAligned ? 1f : 0f);
+                warpMaterial.SetFloat("_ScreenFlipX", screenFlipX ? 1f : 0f);
                 warpMaterial.SetFloat("_ShowGrid", active && showTestGrid ? 1f : 0f);
                 warpMaterial.SetFloat("_GridCells", 10f);
                 warpMaterial.SetFloat("_ShowCorners", active && calibrationMode ? 1f : 0f);
@@ -471,6 +546,8 @@ namespace Brick2Life.Feedback
 
         private void HandleCalibrationHotkeys()
         {
+            GameObject focused = EventSystem.current != null ? EventSystem.current.currentSelectedGameObject : null;
+            if (focused != null && focused.TryGetComponent(out InputField field) && field.isFocused) return;
             if (Input.GetKeyDown(KeyCode.F10))
                 CalibrationMode = !CalibrationMode;
 

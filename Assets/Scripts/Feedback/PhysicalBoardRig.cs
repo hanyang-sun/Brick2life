@@ -52,6 +52,9 @@ namespace Brick2Life.Feedback
         private SimulationBoardSession board;
         private SimulationBrickEditor editor;
         private PhysicalBoardCamera cameraInput;
+        private PhysicalProjectorAlignment projectorAlignment;
+        private SimulationRealProjectorOutput alignmentOutput;
+        private bool automaticBeforeAlignment;
         private GUISkin hardwareSkin;
         private WindowsCameraWindow window;
         private WindowsCameraDriver driverDialog;
@@ -92,6 +95,7 @@ namespace Brick2Life.Feedback
                 RestoreCameraSettings();
                 window?.SetMarkers(cameraCorners, cornerCount);
             }
+            AdvanceProjectorAlignment();
             if (window == null) return;
             if (window.CloseRequested)
             {
@@ -103,7 +107,8 @@ namespace Brick2Life.Feedback
 
             bool active = cameraInput != null;
             bool live = active && cameraInput.HasLiveFrame;
-            bool canPick = CanConfigure && live;
+            bool canConfigure = CanConfigure && projectorAlignment == null;
+            bool canPick = canConfigure && live;
             UpdatePreview(live);
             string status = live
                 ? $"实收 {cameraInput.Width}×{cameraInput.Height} / {RateLabel(cameraInput.DeliveredFps)} · 预览 {RateLabel(shownFps)}"
@@ -122,7 +127,7 @@ namespace Brick2Life.Feedback
                 instructions = $"当前请求 {request.x}×{request.y} / {FrameRates[stream.capture]} fps · 预览上限 {FrameRates[stream.preview]} fps";
             }
             if (driverNotice != null) instructions = driverNotice;
-            window.SetControls(active, CanConfigure, canPick, canPick && CanSaveCalibration,
+            window.SetControls(active, canConfigure, canPick, canPick && CanSaveCalibration,
                 string.IsNullOrEmpty(status) ? instructions : status + "\n" + instructions);
         }
 
@@ -162,7 +167,7 @@ namespace Brick2Life.Feedback
 
         private void HandleWindowInput(WindowsCameraWindow.Command command, Vector2 point)
         {
-            if (driverDevice != null) return;
+            if (driverDevice != null || projectorAlignment != null) return;
             if (command == WindowsCameraWindow.Command.Parameters)
             {
                 driverNotice = null;
@@ -375,6 +380,7 @@ namespace Brick2Life.Feedback
 
         private void End()
         {
+            FinishProjectorAlignment("相机已关闭，投影对齐已停止。");
             if (cameraInput == null) return;
             if (vision != null && vision.UsingPhysicalCamera) { vision.UsePhysicalCamera(null); vision.Automatic = wasAutomatic; }
             if (editor != null) editor.enabled = wasEditorEnabled;
@@ -388,11 +394,79 @@ namespace Brick2Life.Feedback
 
         private void OnDestroy()
         {
+            FinishProjectorAlignment("相机已关闭，投影对齐已停止。");
             driverDialog?.Dispose();
             cameraInput?.Dispose();
             cameraInput = null;
             CloseCameraWindow();
             if (hardwareSkin != null) Destroy(hardwareSkin);
+        }
+
+        private void OnDisable() => FinishProjectorAlignment("相机已停用，投影对齐已停止。");
+
+        internal void ToggleProjectorAlignment(SimulationRealProjectorOutput output)
+        {
+            if (projectorAlignment != null)
+            {
+                FinishProjectorAlignment("已取消相机辅助对齐。");
+                return;
+            }
+            if (cameraInput == null || !cameraInput.Ready)
+            {
+                output.ReportCameraAlignment("请先启用 USB 相机并保存相机标定。");
+                return;
+            }
+            if (!CanConfigure || vision == null)
+            {
+                output.ReportCameraAlignment("请在开战前或关卡结束后进行投影对齐。");
+                return;
+            }
+            if (!output.isActiveAndEnabled || !output.OutputEnabled ||
+                (!UnityEngine.Application.isEditor && !output.IsPlayerSecondDisplayActive))
+            {
+                output.ReportCameraAlignment("请先开启投影输出，然后在扩展屏全屏显示。");
+                return;
+            }
+
+            alignmentOutput = output;
+            automaticBeforeAlignment = vision.Automatic;
+            try
+            {
+                projectorAlignment = new PhysicalProjectorAlignment(cameraInput, output);
+                vision.Automatic = false;
+                projectorAlignment.Start();
+            }
+            catch (Exception error)
+            {
+                string status = "无法开始投影对齐：" + error.Message;
+                if (projectorAlignment != null) FinishProjectorAlignment(status);
+                else
+                {
+                    alignmentOutput = null;
+                    output.ReportCameraAlignment(status);
+                }
+            }
+        }
+
+        private void AdvanceProjectorAlignment()
+        {
+            if (projectorAlignment == null) return;
+            try
+            {
+                string status = CanConfigure ? projectorAlignment.Tick() : "当前游戏状态已改变，投影对齐已停止。";
+                if (status != null) FinishProjectorAlignment(status);
+            }
+            catch (Exception error) { FinishProjectorAlignment("投影对齐已停止：" + error.Message); }
+        }
+
+        private void FinishProjectorAlignment(string status)
+        {
+            if (projectorAlignment == null) return;
+            projectorAlignment.Dispose();
+            projectorAlignment = null;
+            if (vision != null) vision.Automatic = automaticBeforeAlignment;
+            if (alignmentOutput != null) alignmentOutput.ReportCameraAlignment(status);
+            alignmentOutput = null;
         }
 
         private void RestoreCameraSettings()

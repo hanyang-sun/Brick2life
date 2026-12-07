@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
+using Brick2Life.Application;
 using Brick2Life.Simulation;
 using Brick2Life.Core;
 using Brick2Life.Vision;
@@ -28,6 +29,8 @@ namespace Brick2Life.Feedback
         private ProjectionSimulator source;
         private Camera contentCamera;
         private RenderTexture output;
+        private Camera physicalContentCamera;
+        private RenderTexture physicalOutput;
         private Material lightMaterial, depthMaterial;
         private CommandBuffer depthCommands;
         private bool renderingContent;
@@ -80,6 +83,81 @@ namespace Brick2Life.Feedback
             return output != null ? (Texture)output : Texture2D.blackTexture;
         }
 
+        internal Texture RenderOutputForPhysicalProjector(ProjectorMountPose pose, Homography3x3 boardToScreen,
+            Homography3x3 boardToSource, Homography3x3 sourceToBoard, int viewportWidth, int viewportHeight,
+            out bool screenFlipX)
+        {
+            screenFlipX = false;
+            if (!isActiveAndEnabled || ProjectionCaptureGate.IsSuppressed) return Texture2D.blackTexture;
+            if (source == null) source = GetComponent<ProjectionSimulator>();
+            if (source == null || !source.IsVisible || source.LastPlan == null) return Texture2D.blackTexture;
+
+            float scale = Mathf.Min(1f, 2f * outputResolution / Mathf.Max(viewportWidth, viewportHeight));
+            int width = Mathf.Max(1, Mathf.RoundToInt(viewportWidth * scale));
+            int height = Mathf.Max(1, Mathf.RoundToInt(viewportHeight * scale));
+            if (physicalOutput == null || physicalOutput.width != width || physicalOutput.height != height)
+            {
+                Release(physicalOutput);
+                physicalOutput = new RenderTexture(width, height, 24, RenderTextureFormat.ARGB32)
+                {
+                    name = "PhysicalProjectorContent",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                physicalOutput.Create();
+            }
+            if (physicalContentCamera == null) physicalContentCamera = CreateContentCamera("PhysicalProjectorContentCamera");
+
+            // Azimuth is measured relative to the four physical corner guides, including when the artwork is rotated.
+            WarpPoint direction = pose.LensDirection;
+            var outward = new Vector3((float)(boardToSource.M00 * direction.X + boardToSource.M01 * direction.Y), 0,
+                (float)(boardToSource.M10 * direction.X + boardToSource.M11 * direction.Y));
+            float cellCm = (float)ProjectorMountPose.BrickSizeCm;
+            float pitchCm = (float)(pose.BoardWidthCm / BoardDefinition.Size);
+            float center = BoardDefinition.Size * 0.5f;
+            var lens = new Vector3(center, (float)(pose.HeightCm / cellCm), center) + outward * (float)(pose.HorizontalCm / pitchCm);
+            float pitch = (float)pose.TiltDegrees * Mathf.Deg2Rad;
+            Vector3 forward = Vector3.down * (Mathf.Cos(pitch) / cellCm) - outward * (Mathf.Sin(pitch) / pitchCm);
+            Vector3 up = Vector3.up * Mathf.Sin(pitch) - outward * Mathf.Cos(pitch);
+            physicalContentCamera.transform.SetPositionAndRotation(lens, Quaternion.LookRotation(forward, up));
+
+            Homography3x3 floor = boardToScreen.Multiply(sourceToBoard);
+            Homography3x3 top = pose.SurfaceToScreen(boardToScreen, sourceToBoard, 1);
+            Matrix4x4 clip = CreatePhysicalClipMatrix(floor, top, out screenFlipX);
+            physicalContentCamera.projectionMatrix = clip * physicalContentCamera.cameraToWorldMatrix;
+            physicalContentCamera.cullingMatrix = clip;
+            RenderContent(physicalContentCamera, physicalOutput);
+            return physicalOutput;
+        }
+
+        private static Matrix4x4 CreatePhysicalClipMatrix(Homography3x3 floor, Homography3x3 top, out bool screenFlipX)
+        {
+            // Lifting a parallel plane changes only the constant column of its homography. That difference
+            // is the world-Y coefficient, so each ray through the lens has the same projected pixel at every height.
+            double centerW = (floor.M20 + floor.M21) * 0.5 + floor.M22;
+            Vector4 x = LiftRow(floor.M00, floor.M01, floor.M02, top.M02, centerW);
+            Vector4 y = LiftRow(floor.M10, floor.M11, floor.M12, top.M12, centerW);
+            Vector4 w = LiftRow(floor.M20, floor.M21, floor.M22, top.M22, centerW);
+            const float near = 0.0001f, far = 100f; // Projective depth in units of the board-center depth.
+            Vector4 z = w * ((far + near) / (far - near));
+            z.w -= 2f * far * near / (far - near);
+            floor.TryTransform(new WarpPoint(0, 0), out WarpPoint origin);
+            floor.TryTransform(new WarpPoint(1, 0), out WarpPoint right);
+            floor.TryTransform(new WarpPoint(0, 1), out WarpPoint up);
+            screenFlipX = (right.X - origin.X) * (up.Y - origin.Y) < (right.Y - origin.Y) * (up.X - origin.X);
+            var result = new Matrix4x4();
+            // Keep front-face winding in the render target and apply the reflection during compositing.
+            result.SetRow(0, screenFlipX ? w - 2 * x : 2 * x - w);
+            result.SetRow(1, 2 * y - w);
+            result.SetRow(2, z);
+            result.SetRow(3, w);
+            return result;
+        }
+
+        private static Vector4 LiftRow(double x, double z, double floor, double top, double centerW) =>
+            new Vector4((float)(x / (BoardDefinition.Size * centerW)), (float)((top - floor) / centerW),
+                (float)(z / (BoardDefinition.Size * centerW)), (float)(floor / centerW));
+
         /// <summary>Computes the normalized UV rect occupied by the 10x10 board plane (y=0) in OutputTexture.</summary>
         public bool TryGetBoardUvRect(out Rect uvRect, float boardWidth = 10f, float boardHeight = 10f)
         {
@@ -103,6 +181,12 @@ namespace Brick2Life.Feedback
 
         private void RenderContentToOutput()
         {
+            RenderContent(contentCamera, output);
+            lastContentRenderFrame = Time.frameCount;
+        }
+
+        private void RenderContent(Camera camera, RenderTexture destination)
+        {
             renderingContent = true;
             contentRenderers.Clear();
             if (source.MarksRoot != null) contentRenderers.AddRange(source.MarksRoot.GetComponentsInChildren<Renderer>());
@@ -111,9 +195,8 @@ namespace Brick2Life.Feedback
             try
             {
                 foreach (Renderer renderer in contentRenderers) renderer.forceRenderingOff = false;
-                contentCamera.targetTexture = output;
-                contentCamera.Render();
-                lastContentRenderFrame = Time.frameCount;
+                camera.targetTexture = destination;
+                camera.Render();
             }
             finally
             {
@@ -140,7 +223,8 @@ namespace Brick2Life.Feedback
         private void OnDestroy()
         {
             if (contentCamera != null) DestroyOwned(contentCamera.gameObject);
-            Release(output); depthCommands?.Release();
+            if (physicalContentCamera != null) DestroyOwned(physicalContentCamera.gameObject);
+            Release(output); Release(physicalOutput); depthCommands?.Release();
             DestroyOwned(lightMaterial); DestroyOwned(depthMaterial);
             DestroyOwned(observationOutput);
             responseCalibration?.Dispose();
@@ -175,19 +259,26 @@ namespace Brick2Life.Feedback
             }
             if (contentCamera == null)
             {
-                var go = new GameObject("VirtualProjectorContent", typeof(Camera)) { hideFlags = HideFlags.HideAndDontSave };
-                SceneManager.MoveGameObjectToScene(go, gameObject.scene);
-                contentCamera = go.GetComponent<Camera>();
-                contentCamera.enabled = false;
-                contentCamera.orthographic = false;
+                contentCamera = CreateContentCamera("VirtualProjectorContent");
                 contentCamera.aspect = 1; contentCamera.nearClipPlane = 0.1f; contentCamera.farClipPlane = Far;
-                contentCamera.clearFlags = CameraClearFlags.SolidColor; contentCamera.backgroundColor = Color.clear;
-                contentCamera.cullingMask = 1 << SourceLayer;
-                contentCamera.allowHDR = false; contentCamera.allowMSAA = false;
             }
             // Bake and reproject with the same optics, including runtime pose/FOV changes.
             contentCamera.fieldOfView = fieldOfView;
             contentCamera.transform.SetPositionAndRotation(projectorPosition, Quaternion.Euler(projectorAngles));
+        }
+
+        private Camera CreateContentCamera(string cameraName)
+        {
+            var go = new GameObject(cameraName, typeof(Camera)) { hideFlags = HideFlags.HideAndDontSave };
+            SceneManager.MoveGameObjectToScene(go, gameObject.scene);
+            var camera = go.GetComponent<Camera>();
+            camera.enabled = false;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.clear;
+            camera.cullingMask = 1 << SourceLayer;
+            camera.allowHDR = false;
+            camera.allowMSAA = false;
+            return camera;
         }
 
         private void BeforeCamera(Camera camera)
