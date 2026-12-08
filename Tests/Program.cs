@@ -14,5 +14,6 @@ LocalOverlapRerouteChecks.Run();
 CenteredRouteChecks.Run();
 RecognitionSamplingCadenceChecks.Run();
 ProjectedLightChecks.Run();
+PhysicalBoardRecognizerChecks.Run();
 ProjectorWarpChecks.Run();
 Console.WriteLine("BRICK2LIFE_CHECKS_PASSED");

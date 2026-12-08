@@ -55,6 +55,7 @@ namespace Brick2Life.Feedback
             if (light == null) light = adapter.Projection.gameObject.AddComponent<SimulationProjectedLight>();
             EnsureRealProjectorComponents(adapter.Projection.gameObject);
             monitor.UseProjectedLight(light);
+            monitor.UseRealProjector(adapter.Projection.GetComponent<SimulationRealProjectorOutput>());
             VisionConnected = true;
             Session = monitor.Session;
             monitor.UpdateApplied += OnVisionUpdate;

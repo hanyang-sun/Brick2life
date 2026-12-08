@@ -12,6 +12,7 @@ namespace Brick2Life.Feedback
         private const string CameraPreferences = "Brick2Life.PhysicalCamera.v1";
         private const string StreamPreferences = "Brick2Life.CameraStream.v1";
         private const string DriverReviewPreferences = "Brick2Life.CameraDriverReview.v1";
+        private const string PhotometricPreferences = "Brick2Life.PhysicalPhotometric.v1";
         private const int PickBackground = 6;
         private static readonly Vector2Int[] CaptureSizes = { new Vector2Int(640, 480), new Vector2Int(1280, 720), new Vector2Int(1920, 1080) };
         private static readonly int[] FrameRates = { 15, 30, 60 };
@@ -27,8 +28,21 @@ namespace Brick2Life.Feedback
             public bool mirrored;
             public Vector2[] corners;
             public Color32[] colors;
+            public int[] swatchCells;
             public bool hasBackground;
             public Color32 background;
+        }
+
+        [Serializable]
+        private sealed class PhotometricSettings
+        {
+            public string device;
+            public int width, height, rotation;
+            public bool mirrored;
+            public Vector2[] corners;
+            public Color32[] tableBlack;
+            public Color32[] tableWhite;
+            public double whiteCommandLevel;
         }
 
         [Serializable]
@@ -55,6 +69,8 @@ namespace Brick2Life.Feedback
         private PhysicalProjectorAlignment projectorAlignment;
         private SimulationRealProjectorOutput alignmentOutput;
         private bool automaticBeforeAlignment;
+        private PhysicalPhotometricCalibration photometricCalibration;
+        private bool automaticBeforePhotometric;
         private GUISkin hardwareSkin;
         private WindowsCameraWindow window;
         private WindowsCameraDriver driverDialog;
@@ -63,6 +79,9 @@ namespace Brick2Life.Feedback
         private StreamSettings stream;
         private readonly Vector2[] cameraCorners = new Vector2[4];
         private readonly Color32[] cameraColors = new Color32[2];
+        private readonly int[] swatchCells = { -1, -1 };
+        private Color32[] photometricBlack, photometricWhite;
+        private double photometricWhiteLevel = 1.0;
         private Color32 boardColor;
         private int cameraPick = -1, cornerCount, colorCount;
         private double nextPreviewAt, previewRateAt, shownFps;
@@ -96,6 +115,7 @@ namespace Brick2Life.Feedback
                 window?.SetMarkers(cameraCorners, cornerCount);
             }
             AdvanceProjectorAlignment();
+            AdvancePhotometricCalibration();
             if (window == null) return;
             if (window.CloseRequested)
             {
@@ -107,7 +127,7 @@ namespace Brick2Life.Feedback
 
             bool active = cameraInput != null;
             bool live = active && cameraInput.HasLiveFrame;
-            bool canConfigure = CanConfigure && projectorAlignment == null;
+            bool canConfigure = CanConfigure && projectorAlignment == null && photometricCalibration == null;
             bool canPick = canConfigure && live;
             UpdatePreview(live);
             string status = live
@@ -167,7 +187,7 @@ namespace Brick2Life.Feedback
 
         private void HandleWindowInput(WindowsCameraWindow.Command command, Vector2 point)
         {
-            if (driverDevice != null || projectorAlignment != null) return;
+            if (driverDevice != null || projectorAlignment != null || photometricCalibration != null) return;
             if (command == WindowsCameraWindow.Command.Parameters)
             {
                 driverNotice = null;
@@ -223,6 +243,11 @@ namespace Brick2Life.Feedback
                 case WindowsCameraWindow.Command.SelectBackground:
                     pickError = null;
                     cameraPick = PickBackground;
+                    break;
+                case WindowsCameraWindow.Command.CalibratePhotometric:
+                    cameraPick = -1;
+                    pickError = null;
+                    StartPhotometricCalibration();
                     break;
                 case WindowsCameraWindow.Command.Save when CanSaveCalibration:
                     cameraPick = -1;
@@ -328,7 +353,13 @@ namespace Brick2Life.Feedback
                 if (CanSaveCalibration) message += " 请保存相机标定。";
                 return;
             }
-            cameraColors[cameraPick++ - 4] = sampled;
+            int swatchIndex = cameraPick - 4;
+            swatchCells[swatchIndex] = cornerCount == 4 &&
+                PhysicalBoardCamera.TryGetCellIndexAtUv(board.Definition, cameraCorners, point, out int cellIndex)
+                ? cellIndex
+                : -1;
+            cameraColors[swatchIndex] = sampled;
+            cameraPick++;
             colorCount = cameraPick - 4;
             if (colorCount == SwatchIds.Length)
             {
@@ -369,6 +400,8 @@ namespace Brick2Life.Feedback
                 vision.Automatic = true;
                 vision.UsePhysicalCamera(cameraInput);
                 cameraPick = -1; cornerCount = colorCount = 0;
+                swatchCells[0] = swatchCells[1] = -1;
+                photometricBlack = photometricWhite = null;
                 hasBoardColor = false;
                 window?.SetFrame(null, 0, 0);
                 lastPreviewSequence = 0;
@@ -381,6 +414,7 @@ namespace Brick2Life.Feedback
         private void End()
         {
             FinishProjectorAlignment("相机已关闭，投影对齐已停止。");
+            FinishPhotometricCalibration("相机已关闭，光度校准已停止。");
             if (cameraInput == null) return;
             if (vision != null && vision.UsingPhysicalCamera) { vision.UsePhysicalCamera(null); vision.Automatic = wasAutomatic; }
             if (editor != null) editor.enabled = wasEditorEnabled;
@@ -388,21 +422,34 @@ namespace Brick2Life.Feedback
             cameraInput = null;
             cameraPick = -1;
             cornerCount = colorCount = 0;
+            swatchCells[0] = swatchCells[1] = -1;
+            photometricBlack = photometricWhite = null;
             hasBoardColor = false;
             message = "已切回仿真相机。";
         }
 
         private void OnDestroy()
         {
-            FinishProjectorAlignment("相机已关闭，投影对齐已停止。");
-            driverDialog?.Dispose();
-            cameraInput?.Dispose();
-            cameraInput = null;
-            CloseCameraWindow();
+            CleanupAllNativeResources("相机已关闭。");
             if (hardwareSkin != null) Destroy(hardwareSkin);
         }
 
-        private void OnDisable() => FinishProjectorAlignment("相机已停用，投影对齐已停止。");
+        private void OnDisable()
+        {
+            CleanupAllNativeResources("相机已停用。");
+        }
+
+        private void CleanupAllNativeResources(string reason)
+        {
+            FinishProjectorAlignment(reason);
+            FinishPhotometricCalibration(reason);
+            driverDialog?.Dispose();
+            driverDialog = null;
+            driverDevice = null;
+            waitingForDriverDialog = false;
+            End();
+            CloseCameraWindow();
+        }
 
         internal void ToggleProjectorAlignment(SimulationRealProjectorOutput output)
         {
@@ -469,6 +516,108 @@ namespace Brick2Life.Feedback
             alignmentOutput = null;
         }
 
+        private void StartPhotometricCalibration()
+        {
+            if (cameraInput == null || !cameraInput.HasLiveFrame)
+            {
+                message = "请先启用 USB 相机。";
+                return;
+            }
+            if (cornerCount != 4 || !BoardPlaneMap.TryCreate(cameraCorners, out _))
+            {
+                message = "请先点击「选棋盘四角」并框定空棋盘。";
+                return;
+            }
+            var realOutput = FindFirstObjectByType<SimulationRealProjectorOutput>();
+            if (realOutput == null || !realOutput.isActiveAndEnabled || !realOutput.OutputEnabled ||
+                (!UnityEngine.Application.isEditor && !realOutput.IsPlayerSecondDisplayActive))
+            {
+                message = "请先开启真实投影输出（扩展屏或投影窗口），并清空棋盘积木再校准。";
+                return;
+            }
+
+            automaticBeforePhotometric = vision != null && vision.Automatic;
+            try
+            {
+                photometricCalibration = new PhysicalPhotometricCalibration(cameraInput, realOutput, board.Definition, cameraCorners);
+                if (vision != null) vision.Automatic = false;
+                photometricCalibration.Start();
+                message = "正在采集空棋盘黑白投影基准，请勿遮挡棋盘…";
+            }
+            catch (Exception error)
+            {
+                string status = "无法开始投影光度校准：" + error.Message;
+                if (photometricCalibration != null) FinishPhotometricCalibration(status);
+                else message = status;
+            }
+        }
+
+        private void AdvancePhotometricCalibration()
+        {
+            if (photometricCalibration == null) return;
+            try
+            {
+                string status = CanConfigure ? photometricCalibration.Tick() : "当前游戏状态已改变，光度校准已停止。";
+                if (status != null) FinishPhotometricCalibration(status);
+            }
+            catch (Exception error) { FinishPhotometricCalibration("光度校准已停止：" + error.Message); }
+        }
+
+        private void FinishPhotometricCalibration(string status)
+        {
+            if (photometricCalibration == null) return;
+            bool completed = photometricCalibration.Completed;
+            RgbColor[] black = photometricCalibration.TableBlack;
+            RgbColor[] white = photometricCalibration.TableWhite;
+            double whiteLevel = photometricCalibration.WhiteCommandLevel;
+            photometricCalibration.Dispose();
+            photometricCalibration = null;
+            if (vision != null) vision.Automatic = automaticBeforePhotometric;
+
+            if (!completed || black == null || white == null)
+            {
+                message = status;
+                return;
+            }
+
+            photometricBlack = ToColor32Array(black);
+            photometricWhite = ToColor32Array(white);
+            photometricWhiteLevel = whiteLevel;
+
+            if (CanSaveCalibration)
+            {
+                ApplyCameraSettings(true);
+                if (cameraInput.SpatialProfile != null && photometricBlack != null)
+                {
+                    int dirty = cameraInput.SpatialProfile.ContaminatedCellCount;
+                    message = dirty > 0
+                        ? $"100 格光度已校准并保存（检测到 {dirty} 格疑似有积木残留并已自动修正；建议清空棋盘重校）。"
+                        : "100 格投影光度校准已完成并自动保存！" + FormatSeparationSummary(cameraInput.SpatialProfile);
+                }
+            }
+            else
+            {
+                SavePhotometricSettings();
+                message = "100 格黑白光度基准已采集；请继续取红绿色样与棋盘底色并保存。";
+            }
+        }
+
+        private static Color32[] ToColor32Array(RgbColor[] colors)
+        {
+            var result = new Color32[colors.Length];
+            for (int i = 0; i < colors.Length; i++)
+                result[i] = new Color32(colors[i].R, colors[i].G, colors[i].B, 255);
+            return result;
+        }
+
+        private static RgbColor[] ToRgbColorArray(Color32[] colors)
+        {
+            var result = new RgbColor[colors.Length];
+            for (int i = 0; i < colors.Length; i++)
+                result[i] = new RgbColor(colors[i].r, colors[i].g, colors[i].b);
+            return result;
+        }
+
         private void RestoreCameraSettings()
         {
             CameraSettings saved = Load<CameraSettings>(CameraPreferences);
@@ -483,17 +632,56 @@ namespace Brick2Life.Feedback
                 {
                     cornerCount = review.geometryChanged ? 0 : 4;
                     colorCount = 0;
+                    swatchCells[0] = swatchCells[1] = -1;
+                    photometricBlack = photometricWhite = null;
                     hasBoardColor = false;
-                    message = review.geometryChanged ? "镜头参数已变，请重新标定四角和颜色。" : "图像参数已变，请重新取红绿和棋盘底色。";
+                    message = review.geometryChanged ? "镜头参数已变，请重新标定四角和颜色。" : "图像参数已变，请重新取红绿、底色并重新做投影光度校准。";
                     return;
                 }
                 Array.Copy(saved.colors, cameraColors, 2);
+                if (saved.swatchCells?.Length == 2) Array.Copy(saved.swatchCells, swatchCells, 2);
+                else swatchCells[0] = swatchCells[1] = -1;
+                RestorePhotometricSettings(cameraCorners);
                 cornerCount = 4; colorCount = 2;
                 hasBoardColor = saved.hasBackground;
                 boardColor = saved.background;
                 ApplyCameraSettings(false);
             }
             else message = "请标定棋盘四角、红绿色样和棋盘底色。";
+        }
+
+        private void RestorePhotometricSettings(Vector2[] expectedCorners)
+        {
+            photometricBlack = photometricWhite = null;
+            photometricWhiteLevel = 1.0;
+            PhotometricSettings saved = Load<PhotometricSettings>(PhotometricPreferences);
+            if (saved == null || saved.device != cameraInput.DeviceName || saved.width != cameraInput.Width ||
+                saved.height != cameraInput.Height || saved.rotation != cameraInput.Rotation || saved.mirrored != cameraInput.Mirrored ||
+                saved.tableBlack?.Length != board.Definition.CellCount || saved.tableWhite?.Length != board.Definition.CellCount ||
+                saved.corners?.Length != 4)
+                return;
+            for (int i = 0; i < 4; i++)
+                if (Vector2.Distance(saved.corners[i], expectedCorners[i]) > 1e-3f) return;
+            photometricBlack = saved.tableBlack;
+            photometricWhite = saved.tableWhite;
+            photometricWhiteLevel = saved.whiteCommandLevel > 0.05 && saved.whiteCommandLevel <= 1.0 ? saved.whiteCommandLevel : 1.0;
+        }
+
+        private void SavePhotometricSettings()
+        {
+            if (cameraInput == null || photometricBlack == null || photometricWhite == null) return;
+            Save(PhotometricPreferences, new PhotometricSettings
+            {
+                device = cameraInput.DeviceName,
+                width = cameraInput.Width,
+                height = cameraInput.Height,
+                rotation = cameraInput.Rotation,
+                mirrored = cameraInput.Mirrored,
+                corners = (Vector2[])cameraCorners.Clone(),
+                tableBlack = (Color32[])photometricBlack.Clone(),
+                tableWhite = (Color32[])photometricWhite.Clone(),
+                whiteCommandLevel = photometricWhiteLevel
+            });
         }
 
         private void ApplyCameraSettings(bool save)
@@ -506,24 +694,76 @@ namespace Brick2Life.Feedback
                     Color32 color = cameraColors[i];
                     swatches[i] = new ColorSwatch(SwatchIds[i], new RgbColor(color.r, color.g, color.b));
                 }
-                cameraInput.Configure(board.Definition, cameraCorners, swatches,
-                    hasBoardColor ? new RgbColor(boardColor.r, boardColor.g, boardColor.b) : (RgbColor?)null);
-                vision.UsePhysicalCamera(cameraInput);
-                if (save) Save(CameraPreferences, new CameraSettings
+                SpatialPhotometricProfile spatialProfile = null;
+                string photometricWarning = null;
+                if (photometricBlack != null && photometricWhite != null &&
+                    photometricBlack.Length == board.Definition.CellCount &&
+                    photometricWhite.Length == board.Definition.CellCount)
                 {
-                    device = cameraInput.DeviceName, width = cameraInput.Width, height = cameraInput.Height,
-                    rotation = cameraInput.Rotation, mirrored = cameraInput.Mirrored, corners = cameraCorners, colors = cameraColors,
-                    hasBackground = hasBoardColor, background = boardColor
-                });
+                    try
+                    {
+                        spatialProfile = SpatialPhotometricProfile.Fit(
+                            "physical-" + cameraInput.DeviceName,
+                            new LinearRgb(0, 0, 0),
+                            ToRgbColorArray(photometricBlack),
+                            ToRgbColorArray(photometricWhite),
+                            swatches,
+                            swatchCells,
+                            exposureLocked: true,
+                            whiteCommandLevel: photometricWhiteLevel);
+                    }
+                    catch (Exception photometricError)
+                    {
+                        photometricBlack = photometricWhite = null;
+                        PlayerPrefs.DeleteKey(PhotometricPreferences);
+                        PlayerPrefs.Save();
+                        photometricWarning = photometricError.Message;
+                    }
+                }
+                cameraInput.Configure(board.Definition, cameraCorners, swatches,
+                    hasBoardColor ? new RgbColor(boardColor.r, boardColor.g, boardColor.b) : (RgbColor?)null,
+                    spatialProfile);
+                vision.UsePhysicalCamera(cameraInput);
+                if (save)
+                {
+                    Save(CameraPreferences, new CameraSettings
+                    {
+                        device = cameraInput.DeviceName, width = cameraInput.Width, height = cameraInput.Height,
+                        rotation = cameraInput.Rotation, mirrored = cameraInput.Mirrored,
+                        corners = (Vector2[])cameraCorners.Clone(), colors = (Color32[])cameraColors.Clone(),
+                        swatchCells = (int[])swatchCells.Clone(),
+                        hasBackground = hasBoardColor, background = boardColor
+                    });
+                    if (spatialProfile != null) SavePhotometricSettings();
+                }
                 if (save && Load<DriverReview>(DriverReviewPreferences)?.device == cameraInput.DeviceName)
                 {
                     PlayerPrefs.DeleteKey(DriverReviewPreferences);
                     PlayerPrefs.Save();
                 }
-                message = hasBoardColor ? "相机已标定。移开手和色样，再点战斗面板的「开始」。" :
-                    "旧标定已载入。点「取棋盘底色」补采，再保存。";
+                string sep = FormatSeparationSummary(cameraInput.SpatialProfile);
+                message = photometricWarning != null
+                    ? "相机基础标定已保存（光度校准无效：" + photometricWarning + " 已切回基础抗阴影模式）。" + sep
+                    : hasBoardColor
+                        ? (spatialProfile != null
+                            ? (spatialProfile.ContaminatedCellCount > 0
+                                ? $"已载入（修正 {spatialProfile.ContaminatedCellCount} 格残留积木）。{sep}"
+                                : $"相机与 100 格投影光度已标定。{sep}")
+                            : $"相机已标定（建议执行「投影光度校准」）。{sep}")
+                        : "旧标定已载入。点「取棋盘底色」补采，再保存。";
             }
             catch (Exception error) { message = error.Message; }
+        }
+
+        private static string FormatSeparationSummary(SpatialPhotometricProfile profile)
+        {
+            if (profile == null || profile.RelativeColorChromaticity.Count < 2) return "";
+            LabColor red = LabColor.FromLinearRgb(profile.RelativeColorChromaticity[0]);
+            LabColor green = LabColor.FromLinearRgb(profile.RelativeColorChromaticity[1]);
+            double dRed = red.ChromaticityDistanceTo(LabColor.Neutral);
+            double dGreen = green.ChromaticityDistanceTo(LabColor.Neutral);
+            double dRg = red.ChromaticityDistanceTo(green);
+            return $" 分离度 红{dRed:0}/绿{dGreen:0}/双色{dRg:0}";
         }
 
         private void OnGUI()

@@ -1,7 +1,9 @@
 using System;
 using System.IO;
 using Brick2Life.Application;
+using Brick2Life.Core;
 using Brick2Life.Simulation;
+using Brick2Life.Vision;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
@@ -16,7 +18,7 @@ namespace Brick2Life.Feedback
     /// Works in both Standalone Player (Unity Multi-Display) and Editor Play Mode (via Editor window).
     /// </summary>
     [DisallowMultipleComponent]
-    public sealed class SimulationRealProjectorOutput : MonoBehaviour
+    public sealed class SimulationRealProjectorOutput : MonoBehaviour, IRealProjectorCommandSource
     {
         private const string CalibrationFileName = "real-projector-calibration.json";
         private const string WarpShaderPath = "ProjectedLight/ProjectorWarpOutput";
@@ -42,6 +44,8 @@ namespace Brick2Life.Feedback
         private bool draggingPlayerCorner;
         private int activePlayerDisplay = -1;
         private Texture cameraAlignmentPattern;
+        private Texture2D commandReadback;
+        private double lastActiveBlitTime = double.NegativeInfinity;
 
         internal double CameraAlignmentPatternShownAt { get; private set; } = double.PositiveInfinity;
         public bool ShowingCameraAlignmentPattern => cameraAlignmentPattern != null;
@@ -191,6 +195,12 @@ namespace Brick2Life.Feedback
                 if (UnityApp.isPlaying) Destroy(warpMaterial);
                 else DestroyImmediate(warpMaterial);
                 warpMaterial = null;
+            }
+            if (commandReadback != null)
+            {
+                if (UnityApp.isPlaying) Destroy(commandReadback);
+                else DestroyImmediate(commandReadback);
+                commandReadback = null;
             }
         }
 
@@ -434,6 +444,7 @@ namespace Brick2Life.Feedback
             {
                 bool suppressed = ProjectionCaptureGate.IsSuppressed;
                 bool active = isActiveAndEnabled && outputEnabled && !suppressed;
+                if (active && !gridOnly) lastActiveBlitTime = Time.realtimeSinceStartupAsDouble;
                 bool validTransforms = config.TryBuildTransforms(out Homography3x3 screenToBoard, out Homography3x3 boardToSourceUv);
                 if (!validTransforms)
                 {
@@ -614,6 +625,179 @@ namespace Brick2Life.Feedback
             m.m30 = 0f; m.m31 = 0f; m.m32 = 0f; m.m33 = 1f;
             return m;
         }
+
+        public bool TrySampleProjectedCommands(
+            BoardDefinition definition,
+            VisionCalibration floorCalibration,
+            VisionCalibration topCalibration,
+            out CellProjection floorProjection,
+            out CellProjection topProjection)
+        {
+            floorProjection = null;
+            topProjection = null;
+            if (definition == null || floorCalibration == null || !isActiveAndEnabled || !outputEnabled ||
+                gridOnly || ProjectionCaptureGate.IsSuppressed || cameraAlignmentPattern != null)
+                return false;
+
+            bool liveOutput = IsPlayerSecondDisplayActive ||
+                (UnityApp.isEditor && Time.realtimeSinceStartupAsDouble - lastActiveBlitTime < 1.5);
+            if (!liveOutput) return false;
+            if (projectedLight == null) projectedLight = GetComponent<SimulationProjectedLight>();
+            if (projectedLight == null) return false;
+
+            bool boardContent = cropToBoard && projectedLight.CalibrationPattern == null;
+            bool validTransforms = config.TryBuildTransforms(out Homography3x3 screenToBoard, out Homography3x3 boardToSourceUv);
+            float gain = (float)config.Gain;
+
+            if (installationPoseEnabled && validTransforms && boardContent &&
+                screenToBoard.TryInvert(out Homography3x3 boardToScreen) &&
+                boardToSourceUv.TryInvert(out Homography3x3 sourceToBoard))
+            {
+                Texture source = projectedLight.RenderOutputForPhysicalProjector(
+                    installationPose, boardToScreen, boardToSourceUv, sourceToBoard, 512, 512, out bool screenFlipX);
+                if (!TryReadCommandTexture(source, out Texture2D tex)) return false;
+                floorProjection = SampleScreenSpace(definition, floorCalibration, tex, boardToScreen, screenFlipX, gain);
+                Homography3x3 topToScreen = installationPose.SurfaceToScreen(boardToScreen, Homography3x3.Identity, 1);
+                topProjection = SampleScreenSpace(definition, topCalibration ?? floorCalibration, tex, topToScreen, screenFlipX, gain);
+                return true;
+            }
+
+            Texture flatSource = projectedLight.RenderOutputForExternalDisplay();
+            if (!TryReadCommandTexture(flatSource, out Texture2D flatTex)) return false;
+            Rect sourceRect = boardContent && projectedLight.TryGetBoardUvRect(out Rect rect) ? rect : new Rect(0, 0, 1, 1);
+            floorProjection = SampleBoardSpace(definition, floorCalibration, flatTex,
+                validTransforms ? boardToSourceUv : Homography3x3.Identity, sourceRect, gain);
+            topProjection = floorProjection;
+            return true;
+        }
+
+        private bool TryReadCommandTexture(Texture source, out Texture2D target)
+        {
+            target = null;
+            if (source == null || source.width < 1 || source.height < 1) return false;
+            if (commandReadback == null || commandReadback.width != source.width || commandReadback.height != source.height)
+            {
+                if (commandReadback != null)
+                {
+                    if (UnityApp.isPlaying) Destroy(commandReadback);
+                    else DestroyImmediate(commandReadback);
+                }
+                commandReadback = new Texture2D(source.width, source.height, TextureFormat.RGBA32, false, true)
+                {
+                    hideFlags = HideFlags.HideAndDontSave,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+            }
+            RenderTexture previous = RenderTexture.active;
+            RenderTexture temporary = null;
+            try
+            {
+                if (source is RenderTexture rt) RenderTexture.active = rt;
+                else
+                {
+                    temporary = RenderTexture.GetTemporary(source.width, source.height, 0);
+                    Graphics.Blit(source, temporary);
+                    RenderTexture.active = temporary;
+                }
+                commandReadback.ReadPixels(new Rect(0, 0, source.width, source.height), 0, 0);
+                commandReadback.Apply(false, false);
+                target = commandReadback;
+                return true;
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                if (temporary != null) RenderTexture.ReleaseTemporary(temporary);
+            }
+        }
+
+        private static CellProjection SampleScreenSpace(
+            BoardDefinition definition,
+            VisionCalibration calibration,
+            Texture2D tex,
+            Homography3x3 boardToScreen,
+            bool screenFlipX,
+            float gain)
+        {
+            int count = calibration.SamplesPerAxis * calibration.SamplesPerAxis;
+            int perAxis = calibration.SamplesPerAxis;
+            var r = new double[definition.CellCount][];
+            var g = new double[definition.CellCount][];
+            var b = new double[definition.CellCount][];
+            for (int cell = 0; cell < definition.CellCount; cell++)
+            {
+                r[cell] = new double[count];
+                g[cell] = new double[count];
+                b[cell] = new double[count];
+                int gx = cell % definition.Width;
+                int gy = cell / definition.Width;
+                for (int s = 0; s < count; s++)
+                {
+                    CameraProjection.TopPoint(definition, gx, gy, s % perAxis, s / perAxis, perAxis, calibration.Inset,
+                        calibration.SurfaceY, out double wx, out _, out double wz);
+                    var boardPoint = new WarpPoint(wx / (definition.Width * definition.CellSize), wz / (definition.Height * definition.CellSize));
+                    if (!boardToScreen.TryTransform(boardPoint, out WarpPoint screen)) continue;
+                    double u = screenFlipX ? 1.0 - screen.X : screen.X;
+                    double v = screen.Y;
+                    if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+                    Color px = SampleFilteredColor(tex, (float)u, (float)v);
+                    r[cell][s] = LinearizeCommand(px.r * gain);
+                    g[cell][s] = LinearizeCommand(px.g * gain);
+                    b[cell][s] = LinearizeCommand(px.b * gain);
+                }
+            }
+            return CellProjection.FromSamples(r, g, b);
+        }
+
+        private static CellProjection SampleBoardSpace(
+            BoardDefinition definition,
+            VisionCalibration calibration,
+            Texture2D tex,
+            Homography3x3 boardToSourceUv,
+            Rect sourceRect,
+            float gain)
+        {
+            int count = calibration.SamplesPerAxis * calibration.SamplesPerAxis;
+            int perAxis = calibration.SamplesPerAxis;
+            var r = new double[definition.CellCount][];
+            var g = new double[definition.CellCount][];
+            var b = new double[definition.CellCount][];
+            for (int cell = 0; cell < definition.CellCount; cell++)
+            {
+                r[cell] = new double[count];
+                g[cell] = new double[count];
+                b[cell] = new double[count];
+                int gx = cell % definition.Width;
+                int gy = cell / definition.Width;
+                for (int s = 0; s < count; s++)
+                {
+                    CameraProjection.TopPoint(definition, gx, gy, s % perAxis, s / perAxis, perAxis, calibration.Inset,
+                        calibration.SurfaceY, out double wx, out _, out double wz);
+                    var boardPoint = new WarpPoint(wx / (definition.Width * definition.CellSize), wz / (definition.Height * definition.CellSize));
+                    if (!boardToSourceUv.TryTransform(boardPoint, out WarpPoint oriented)) continue;
+                    float u = sourceRect.x + Mathf.Clamp01((float)oriented.X) * sourceRect.width;
+                    float v = sourceRect.y + Mathf.Clamp01((float)oriented.Y) * sourceRect.height;
+                    Color px = SampleFilteredColor(tex, u, v);
+                    r[cell][s] = LinearizeCommand(px.r * gain);
+                    g[cell][s] = LinearizeCommand(px.g * gain);
+                    b[cell][s] = LinearizeCommand(px.b * gain);
+                }
+            }
+            return CellProjection.FromSamples(r, g, b);
+        }
+
+        private static Color SampleFilteredColor(Texture2D tex, float u, float v)
+        {
+            float du = 1.25f / Mathf.Max(1, tex.width);
+            float dv = 1.25f / Mathf.Max(1, tex.height);
+            return tex.GetPixelBilinear(u, v) * 0.5f
+                + (tex.GetPixelBilinear(u + du, v)
+                 + tex.GetPixelBilinear(u - du, v)
+                 + tex.GetPixelBilinear(u, v + dv)
+                 + tex.GetPixelBilinear(u, v - dv)) * 0.125f;
+        }
+
+        private static double LinearizeCommand(float value) => Math.Pow(Mathf.Clamp01(value), 2.2);
 
         private void NotifyChanged() => Changed?.Invoke();
     }

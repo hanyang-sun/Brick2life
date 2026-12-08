@@ -50,6 +50,17 @@ namespace Brick2Life.Simulation
             return new Vector2(value.x / value.z, value.y / value.z);
         }
 
+        public bool TryUnmap(Vector2 imageUv, out float u, out float v)
+        {
+            u = v = 0;
+            Matrix4x4 inverse = forward.inverse;
+            Vector3 value = inverse.MultiplyVector(new Vector3(imageUv.x, imageUv.y, 1));
+            if (Mathf.Abs(value.z) < 1e-6f || float.IsNaN(value.z)) return false;
+            u = value.x / value.z;
+            v = value.y / value.z;
+            return !float.IsNaN(u) && !float.IsNaN(v);
+        }
+
         private static float Cross(Vector2 a, Vector2 b) => a.x * b.y - a.y * b.x;
     }
 }

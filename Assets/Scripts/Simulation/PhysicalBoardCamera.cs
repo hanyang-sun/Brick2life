@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Brick2Life.Application;
 using Brick2Life.Core;
 using Brick2Life.Vision;
 using UnityEngine;
@@ -15,9 +16,19 @@ namespace Brick2Life.Simulation
         bool TryCapture(out RgbImage frame, out GridSample[][] grid, out DateTimeOffset timestamp);
     }
 
-    public sealed class PhysicalBoardCamera : IPhysicalBoardCamera, IDisposable
+    public interface IProjectedPhysicalBoardCamera : IPhysicalBoardCamera
+    {
+        VisionCalibration TopCalibration { get; }
+        SpatialPhotometricProfile SpatialProfile { get; }
+        GridSample[][] FloorSamples { get; }
+        GridSample[][] TopSamples { get; }
+    }
+
+    public sealed class PhysicalBoardCamera : IProjectedPhysicalBoardCamera, IDisposable
     {
         private const double BrickColorTolerance = 0.55;
+        private const double DefaultPhysicalInset = 0.24;
+        private const int DefaultPhysicalSamplesPerAxis = 7;
         private WebCamTexture webcam;
         private Color32[] pixels;
         private Color32[] uprightPixels;
@@ -33,6 +44,7 @@ namespace Brick2Life.Simulation
         private bool formatChanged;
         private DateTimeOffset capturedAt;
         private GridSample[][] samples;
+        private GridSample[][] topSamples;
 
         public string DeviceName { get; private set; }
         public int Width => rotation == 90 || rotation == 270 ? rawHeight : rawWidth;
@@ -44,7 +56,11 @@ namespace Brick2Life.Simulation
         public bool HasLiveFrame => FrameSequence != 0 && Time.realtimeSinceStartupAsDouble - lastFrameAt < 2;
         public double DeliveredFps => HasLiveFrame ? deliveredFps : 0;
         public VisionCalibration Calibration { get; private set; }
+        public VisionCalibration TopCalibration { get; private set; }
+        public SpatialPhotometricProfile SpatialProfile { get; private set; }
         public BoardPlaneMap BoardMap { get; private set; }
+        public GridSample[][] FloorSamples => samples;
+        public GridSample[][] TopSamples => topSamples ?? samples;
         public bool Ready => Calibration != null && !formatChanged && HasLiveFrame;
 
         public void Start(string deviceName, int width, int height, int fps)
@@ -87,23 +103,40 @@ namespace Brick2Life.Simulation
             lastFrameAt = now;
         }
 
-        public void Configure(BoardDefinition definition, Vector2[] corners, IReadOnlyList<ColorSwatch> swatches, RgbColor? background = null)
+        public void Configure(
+            BoardDefinition definition,
+            Vector2[] corners,
+            IReadOnlyList<ColorSwatch> swatches,
+            RgbColor? background = null,
+            SpatialPhotometricProfile spatialProfile = null,
+            ProjectorMountPose cameraPose = null)
         {
             if (!HasLiveFrame) throw new InvalidOperationException("尚未收到摄像头画面。");
             if (!BoardPlaneMap.TryCreate(corners, out BoardPlaneMap map))
                 throw new InvalidOperationException("请按左上、右上、右下、左下重选四个棋盘角。");
             if (background.HasValue && !FixedGridRecognizer.CanSeparateBackground(background.Value, swatches))
                 throw new InvalidOperationException("棋盘底色与积木色样太接近。请核对样本，或选用颜色区别更大的棋盘。");
-            var calibration = new VisionCalibration("physical-" + Guid.NewGuid().ToString("N"),
-                background ?? new RgbColor(180, 180, 180), swatches, surfaceY: 0, inset: 0.42,
+            string calibrationId = "physical-" + Guid.NewGuid().ToString("N");
+            RgbColor bg = background ?? new RgbColor(180, 180, 180);
+            var calibration = new VisionCalibration(calibrationId,
+                bg, swatches, surfaceY: 0, inset: DefaultPhysicalInset, samplesPerAxis: DefaultPhysicalSamplesPerAxis,
                 backgroundCalibrated: background.HasValue, brickColorTolerance: BrickColorTolerance);
-            samples = CameraProjection.CreateSamples(definition, calibration, Project);
+            var topCalibration = new VisionCalibration(calibrationId,
+                bg, swatches, surfaceY: 1, inset: DefaultPhysicalInset, samplesPerAxis: DefaultPhysicalSamplesPerAxis,
+                backgroundCalibrated: background.HasValue, brickColorTolerance: BrickColorTolerance);
+            samples = CameraProjection.CreateSamples(definition, calibration, ProjectFloor);
+            topSamples = TryBuildLiftedProjector(map, cameraPose, out Homography3x3 topToPreview)
+                ? CameraProjection.CreateSamples(definition, topCalibration, ProjectTop)
+                : samples;
             Calibration = calibration;
+            TopCalibration = topCalibration;
+            SpatialProfile = spatialProfile ?? SpatialPhotometricProfile.FromUniformBackground(
+                calibrationId, definition.CellCount, bg, swatches);
             BoardMap = map;
             formatChanged = false;
             consumedSequence = FrameSequence;
 
-            bool Project(double x, double y, double z, out double pixelX, out double pixelY)
+            bool ProjectFloor(double x, double y, double z, out double pixelX, out double pixelY)
             {
                 // Camera preview top corresponds to +Z, as in the Unity top camera.
                 Vector2 uv = map.Map((float)(x / (definition.Width * definition.CellSize)),
@@ -112,6 +145,94 @@ namespace Brick2Life.Simulation
                 pixelY = uv.y * Height - 0.5;
                 return true;
             }
+
+            bool ProjectTop(double x, double y, double z, out double pixelX, out double pixelY)
+            {
+                var boardPoint = new WarpPoint(
+                    x / (definition.Width * definition.CellSize),
+                    z / (definition.Height * definition.CellSize));
+                if (!topToPreview.TryTransform(boardPoint, out WarpPoint uv))
+                {
+                    pixelX = pixelY = 0;
+                    return false;
+                }
+                pixelX = uv.X * Width - 0.5;
+                pixelY = uv.Y * Height - 0.5;
+                return true;
+            }
+        }
+
+        public void SetSpatialProfile(SpatialPhotometricProfile profile)
+        {
+            SpatialProfile = profile ?? throw new ArgumentNullException(nameof(profile));
+        }
+
+        public bool TrySampleBoardCells(BoardDefinition definition, GridSample[][] targetSamples, out RgbColor[] cellMedians)
+        {
+            cellMedians = null;
+            if (definition == null || targetSamples == null || targetSamples.Length != definition.CellCount ||
+                !HasLiveFrame || !ReadColors(out Color32[] colors))
+                return false;
+
+            int width = Width, height = Height;
+            cellMedians = new RgbColor[definition.CellCount];
+            var rList = new List<byte>(25);
+            var gList = new List<byte>(25);
+            var bList = new List<byte>(25);
+            for (int cell = 0; cell < definition.CellCount; cell++)
+            {
+                rList.Clear(); gList.Clear(); bList.Clear();
+                GridSample[] cellSamples = targetSamples[cell];
+                if (cellSamples != null)
+                {
+                    for (int i = 0; i < cellSamples.Length; i++)
+                    {
+                        GridSample s = cellSamples[i];
+                        if (!s.InFront) continue;
+                        int px = (int)Math.Round(s.PixelX);
+                        int py = (int)Math.Round(s.PixelY);
+                        if (px < 0 || px >= width || py < 0 || py >= height) continue;
+                        Color32 c = colors[(height - 1 - py) * width + px];
+                        rList.Add(c.r); gList.Add(c.g); bList.Add(c.b);
+                    }
+                }
+                if (rList.Count == 0) return false;
+                rList.Sort(); gList.Sort(); bList.Sort();
+                int mid = rList.Count / 2;
+                cellMedians[cell] = new RgbColor(rList[mid], gList[mid], bList[mid]);
+            }
+            return true;
+        }
+
+        public static bool TryGetCellIndexAtUv(BoardDefinition definition, Vector2[] corners, Vector2 imageUv, out int cellIndex)
+        {
+            cellIndex = -1;
+            if (definition == null || !BoardPlaneMap.TryCreate(corners, out BoardPlaneMap map) ||
+                !map.TryUnmap(imageUv, out float u, out float v))
+                return false;
+            if (u < 0 || u >= 1 || v < 0 || v >= 1) return false;
+            int gridX = Math.Min(definition.Width - 1, Math.Max(0, (int)(u * definition.Width)));
+            int gridY = Math.Min(definition.Height - 1, Math.Max(0, (int)((1f - v) * definition.Height)));
+            cellIndex = definition.Index(gridX, gridY);
+            return true;
+        }
+
+        private static bool TryBuildLiftedProjector(BoardPlaneMap map, ProjectorMountPose cameraPose, out Homography3x3 topToPreview)
+        {
+            topToPreview = default;
+            if (cameraPose == null) return false;
+            // Convert BoardPlaneMap (top-down V) to board bottom-left coordinates (0,0)=BL..(1,1)=TR.
+            Vector2 bl = map.Map(0, 1);
+            Vector2 br = map.Map(1, 1);
+            Vector2 tr = map.Map(1, 0);
+            Vector2 tl = map.Map(0, 0);
+            if (!Homography3x3.TryUnitSquareToQuad(
+                    new WarpPoint(bl.x, bl.y), new WarpPoint(br.x, br.y),
+                    new WarpPoint(tr.x, tr.y), new WarpPoint(tl.x, tl.y),
+                    out Homography3x3 boardToPreview))
+                return false;
+            topToPreview = cameraPose.SurfaceToScreen(boardToPreview, Homography3x3.Identity, 1);
+            return true;
         }
 
         public void RequireFreshFrame() => consumedSequence = FrameSequence;
@@ -226,7 +347,8 @@ namespace Brick2Life.Simulation
         public void Dispose()
         {
             if (webcam != null) { webcam.Stop(); UnityEngine.Object.Destroy(webcam); }
-            webcam = null; image = null; Calibration = null; samples = null;
+            webcam = null; image = null; Calibration = null; TopCalibration = null; SpatialProfile = null;
+            samples = null; topSamples = null;
             pixels = null; uprightPixels = null; rgb = null;
             FrameSequence = readSequence = decodedSequence = consumedSequence = rateStartSequence = 0;
             lastFrameAt = double.NegativeInfinity;

@@ -11,21 +11,47 @@ namespace Brick2Life.Feedback
     // The Unity thread owns both the desktop window and the camera. Window messages only queue actions.
     internal sealed class WindowsCameraWindow : IDisposable
     {
-        internal enum Command { ToggleCamera = 1, SelectCorners, SelectSwatches, Save, Parameters, Apply, SystemCamera, SelectBackground, DriverSettings, PreviewClick }
+        internal enum Command { ToggleCamera = 1, SelectCorners, SelectSwatches, Save, Parameters, Apply, SystemCamera, SelectBackground, DriverSettings, PreviewClick, CalibratePhotometric }
 
         private const uint WindowStyle = 0x00CF0000 | 0x02000000; // WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
         private const uint ChildVisible = 0x50000000;
         private const uint TabStop = 0x00010000;
         private const int UseDefault = unchecked((int)0x80000000);
+        private const int GwlpWndProc = -4;
         private static readonly WindowProc Procedure = Dispatch;
+        private static readonly List<WindowsCameraWindow> ActiveInstances = new List<WindowsCameraWindow>();
+        private static readonly IntPtr DefWindowProcPtr = ResolveDefWindowProc();
         private static WindowsCameraWindow instance;
+
+        static WindowsCameraWindow()
+        {
+            AppDomain.CurrentDomain.DomainUnload += (_, __) => DisposeAll();
+        }
+
+        private static void DisposeAll()
+        {
+            for (int i = ActiveInstances.Count - 1; i >= 0; i--)
+            {
+                try { ActiveInstances[i]?.Dispose(); }
+                catch { }
+            }
+            ActiveInstances.Clear();
+        }
+
+        private static IntPtr ResolveDefWindowProc()
+        {
+            IntPtr user32 = GetModuleHandle("user32.dll");
+            return user32 != IntPtr.Zero ? GetProcAddress(user32, "DefWindowProcW") : IntPtr.Zero;
+        }
 
         private readonly Queue<(Command command, Vector2 point)> events = new Queue<(Command, Vector2)>();
         private readonly string className = "Brick2Life.CameraWindow." + Guid.NewGuid().ToString("N");
         private readonly IntPtr module = GetModuleHandle(null);
-        private IntPtr handle, device, toggle, corners, swatches, background, save, status;
+        private IntPtr handle, device, toggle, corners, swatches, background, photometric, save, status;
         private IntPtr parameters, resolution, inputRate, previewRate, apply, systemCamera, driverSettings;
         private readonly IntPtr[] optionLabels = new IntPtr[3];
+        private IntPtr bufferDc, bufferBitmap, bufferPreviousBitmap;
+        private int bufferWidth, bufferHeight;
         private bool parametersVisible;
         private bool registered;
         private int[] bitmap;
@@ -55,6 +81,7 @@ namespace Brick2Life.Feedback
         {
             if (instance != null) throw new InvalidOperationException("USB 相机窗口已打开。");
             instance = this;
+            ActiveInstances.Add(this);
             try
             {
                 var windowClass = new WindowClass
@@ -75,6 +102,7 @@ namespace Brick2Life.Feedback
                 corners = CreateControl("BUTTON", "选棋盘四角", (int)Command.SelectCorners, TabStop);
                 swatches = CreateControl("BUTTON", "取红、绿色样", (int)Command.SelectSwatches, TabStop);
                 background = CreateControl("BUTTON", "取棋盘底色", (int)Command.SelectBackground, TabStop);
+                photometric = CreateControl("BUTTON", "投影光度校准", (int)Command.CalibratePhotometric, TabStop);
                 save = CreateControl("BUTTON", "保存相机标定", (int)Command.Save, TabStop);
                 status = CreateControl("STATIC", "", 0);
                 parameters = CreateControl("BUTTON", "相机参数", (int)Command.Parameters, TabStop);
@@ -90,6 +118,7 @@ namespace Brick2Life.Feedback
                 EnableWindow(corners, false);
                 EnableWindow(swatches, false);
                 EnableWindow(background, false);
+                EnableWindow(photometric, false);
                 EnableWindow(save, false);
                 SetParametersVisible(false);
             }
@@ -121,6 +150,7 @@ namespace Brick2Life.Feedback
             ShowWindow(corners, visible ? 0 : 5);
             ShowWindow(swatches, visible ? 0 : 5);
             ShowWindow(background, visible ? 0 : 5);
+            ShowWindow(photometric, visible ? 0 : 5);
             ShowWindow(save, visible ? 0 : 5);
             foreach (IntPtr label in optionLabels) ShowWindow(label, visible ? 5 : 0);
             ShowWindow(resolution, visible ? 5 : 0);
@@ -171,6 +201,7 @@ namespace Brick2Life.Feedback
                 EnableWindow(corners, allowPick);
                 EnableWindow(swatches, allowPick);
                 EnableWindow(background, allowPick);
+                EnableWindow(photometric, allowPick);
             }
             if (allowSave != canSave)
             {
@@ -231,11 +262,12 @@ namespace Brick2Life.Feedback
             MoveWindow(device, 12, 12, Math.Max(1, width - 245), 27, true);
             MoveWindow(toggle, width - 225, 12, 133, 27, true);
             MoveWindow(parameters, width - 84, 12, 96, 27, true);
-            int buttonWidth = Math.Min(140, width / 4);
+            int buttonWidth = Math.Min(140, width / 5);
             MoveWindow(corners, 12, 46, buttonWidth - 6, 28, true);
             MoveWindow(swatches, 12 + buttonWidth, 46, buttonWidth - 6, 28, true);
             MoveWindow(background, 12 + buttonWidth * 2, 46, buttonWidth - 6, 28, true);
-            MoveWindow(save, 12 + buttonWidth * 3, 46, buttonWidth - 6, 28, true);
+            MoveWindow(photometric, 12 + buttonWidth * 3, 46, buttonWidth - 6, 28, true);
+            MoveWindow(save, 12 + buttonWidth * 4, 46, buttonWidth - 6, 28, true);
             if (parametersVisible)
             {
                 int column = width / 3;
@@ -273,6 +305,46 @@ namespace Brick2Life.Feedback
             InvalidateRect(handle, ref area, false);
         }
 
+        private void EnsureBackBuffer(IntPtr dc, int width, int height)
+        {
+            if (bufferDc == IntPtr.Zero) bufferDc = CreateCompatibleDC(dc);
+            if (bufferDc == IntPtr.Zero) return;
+            if (bufferBitmap != IntPtr.Zero && bufferWidth == width && bufferHeight == height) return;
+            if (bufferBitmap != IntPtr.Zero)
+            {
+                if (bufferPreviousBitmap != IntPtr.Zero) SelectObject(bufferDc, bufferPreviousBitmap);
+                DeleteObject(bufferBitmap);
+                bufferBitmap = IntPtr.Zero;
+            }
+            bufferBitmap = CreateCompatibleBitmap(dc, width, height);
+            if (bufferBitmap == IntPtr.Zero)
+            {
+                bufferWidth = bufferHeight = 0;
+                return;
+            }
+            IntPtr previous = SelectObject(bufferDc, bufferBitmap);
+            if (bufferPreviousBitmap == IntPtr.Zero) bufferPreviousBitmap = previous;
+            bufferWidth = width;
+            bufferHeight = height;
+        }
+
+        private void ReleaseBackBuffer()
+        {
+            if (bufferDc != IntPtr.Zero)
+            {
+                if (bufferPreviousBitmap != IntPtr.Zero) SelectObject(bufferDc, bufferPreviousBitmap);
+                DeleteDC(bufferDc);
+                bufferDc = IntPtr.Zero;
+            }
+            if (bufferBitmap != IntPtr.Zero)
+            {
+                DeleteObject(bufferBitmap);
+                bufferBitmap = IntPtr.Zero;
+            }
+            bufferPreviousBitmap = IntPtr.Zero;
+            bufferWidth = bufferHeight = 0;
+        }
+
         private void Paint()
         {
             IntPtr dc = BeginPaint(handle, out PaintStruct paint);
@@ -280,39 +352,51 @@ namespace Brick2Life.Feedback
             try
             {
                 NativeRect area = PreviewArea();
-                FillRect(dc, ref area, GetStockObject(4)); // BLACK_BRUSH
+                if (area.Width <= 0 || area.Height <= 0) return;
+                EnsureBackBuffer(dc, area.Width, area.Height);
+                bool buffered = bufferDc != IntPtr.Zero && bufferBitmap != IntPtr.Zero;
+                IntPtr targetDc = buffered ? bufferDc : dc;
+                int offsetX = buffered ? -area.left : 0;
+                int offsetY = buffered ? -area.top : 0;
+                var targetArea = new NativeRect(area.left + offsetX, area.top + offsetY, area.right + offsetX, area.bottom + offsetY);
+                FillRect(targetDc, ref targetArea, GetStockObject(4)); // BLACK_BRUSH
                 NativeRect bounds = ImageRect(area);
-                SelectObject(dc, GetStockObject(17));
-                SetBkMode(dc, 1);
+                var targetBounds = new NativeRect(bounds.left + offsetX, bounds.top + offsetY, bounds.right + offsetX, bounds.bottom + offsetY);
+                SelectObject(targetDc, GetStockObject(17));
+                SetBkMode(targetDc, 1);
                 if (bitmap == null)
                 {
-                    SetTextColor(dc, 0x00DDDDDD);
-                    DrawText(dc, "等待 USB 相机画面", -1, ref bounds, 0x25); // Center, middle, one line
-                    return;
+                    SetTextColor(targetDc, 0x00DDDDDD);
+                    DrawText(targetDc, "等待 USB 相机画面", -1, ref targetBounds, 0x25); // Center, middle, one line
                 }
-                var info = new BitmapHeader { size = 40, width = imageWidth, height = imageHeight, planes = 1, bitCount = 32 };
-                if (bounds.Width < imageWidth && bounds.Height < imageHeight)
+                else
                 {
-                    SetStretchBltMode(dc, 4); // HALFTONE
-                    SetBrushOrgEx(dc, 0, 0, IntPtr.Zero);
+                    var info = new BitmapHeader { size = 40, width = imageWidth, height = imageHeight, planes = 1, bitCount = 32 };
+                    if (targetBounds.Width < imageWidth && targetBounds.Height < imageHeight)
+                    {
+                        SetStretchBltMode(targetDc, 4); // HALFTONE
+                        SetBrushOrgEx(targetDc, 0, 0, IntPtr.Zero);
+                    }
+                    int drawn = StretchDIBits(targetDc, targetBounds.left, targetBounds.top, targetBounds.Width, targetBounds.Height,
+                        0, 0, imageWidth, imageHeight, bitmap, ref info, 0, 0x00CC0020);
+                    if (drawn > 0 && bitmapVersion != paintedVersion)
+                    {
+                        paintedVersion = bitmapVersion;
+                        PresentedFrames++;
+                    }
+                    SelectObject(targetDc, GetStockObject(0)); // WHITE_BRUSH
+                    SetTextColor(targetDc, 0);
+                    for (int i = 0; !parametersVisible && i < markerCount; i++)
+                    {
+                        int x = targetBounds.left + (int)(markers[i].x * targetBounds.Width);
+                        int y = targetBounds.top + (int)(markers[i].y * targetBounds.Height);
+                        var badge = new NativeRect(x - 9, y - 9, x + 9, y + 9);
+                        Ellipse(targetDc, badge.left, badge.top, badge.right, badge.bottom);
+                        DrawText(targetDc, (i + 1).ToString(), -1, ref badge, 0x25);
+                    }
                 }
-                int drawn = StretchDIBits(dc, bounds.left, bounds.top, bounds.Width, bounds.Height, 0, 0, imageWidth, imageHeight,
-                    bitmap, ref info, 0, 0x00CC0020);
-                if (drawn > 0 && bitmapVersion != paintedVersion)
-                {
-                    paintedVersion = bitmapVersion;
-                    PresentedFrames++;
-                }
-                SelectObject(dc, GetStockObject(0)); // WHITE_BRUSH
-                SetTextColor(dc, 0);
-                for (int i = 0; !parametersVisible && i < markerCount; i++)
-                {
-                    int x = bounds.left + (int)(markers[i].x * bounds.Width);
-                    int y = bounds.top + (int)(markers[i].y * bounds.Height);
-                    var badge = new NativeRect(x - 9, y - 9, x + 9, y + 9);
-                    Ellipse(dc, badge.left, badge.top, badge.right, badge.bottom);
-                    DrawText(dc, (i + 1).ToString(), -1, ref badge, 0x25);
-                }
+                if (buffered)
+                    BitBlt(dc, area.left, area.top, area.Width, area.Height, bufferDc, 0, 0, 0x00CC0020);
             }
             finally { EndPaint(handle, ref paint); }
         }
@@ -338,9 +422,15 @@ namespace Brick2Life.Feedback
                 case 0x000F when window.handle != IntPtr.Zero: // WM_PAINT
                     window.Paint();
                     return IntPtr.Zero;
+                case 0x0014 when window.handle != IntPtr.Zero: // WM_ERASEBKGND
+                    NativeRect preview = window.PreviewArea();
+                    if (preview.Width > 0 && preview.Height > 0)
+                        ExcludeClipRect(wp, preview.left, preview.top, preview.right, preview.bottom);
+                    break;
                 case 0x0111: // WM_COMMAND
                     int id = (int)(wp.ToInt64() & 0xFFFF);
-                    if (id >= (int)Command.ToggleCamera && id <= (int)Command.DriverSettings)
+                    if ((id >= (int)Command.ToggleCamera && id <= (int)Command.DriverSettings) ||
+                        id == (int)Command.CalibratePhotometric)
                         window.events.Enqueue(((Command)id, default));
                     break;
                 case 0x0201 when window.canPick && !window.parametersVisible && window.bitmap != null: // WM_LBUTTONDOWN
@@ -356,7 +446,13 @@ namespace Brick2Life.Feedback
 
         public void Dispose()
         {
-            if (handle != IntPtr.Zero) DestroyWindow(handle);
+            ActiveInstances.Remove(this);
+            ReleaseBackBuffer();
+            if (handle != IntPtr.Zero)
+            {
+                if (DefWindowProcPtr != IntPtr.Zero) SetWindowLongPtr(handle, GwlpWndProc, DefWindowProcPtr);
+                DestroyWindow(handle);
+            }
             handle = IntPtr.Zero;
             if (registered) UnregisterClass(className, module);
             registered = false;
@@ -407,6 +503,11 @@ namespace Brick2Life.Feedback
         }
 
         [DllImport("kernel32", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
+        [DllImport("kernel32", CharSet = CharSet.Ansi)] private static extern IntPtr GetProcAddress(IntPtr module, string name);
+        [DllImport("user32", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] private static extern IntPtr SetWindowLongPtr64(IntPtr hwnd, int index, IntPtr value);
+        [DllImport("user32", EntryPoint = "SetWindowLongW", SetLastError = true)] private static extern IntPtr SetWindowLong32(IntPtr hwnd, int index, IntPtr value);
+        private static IntPtr SetWindowLongPtr(IntPtr hwnd, int index, IntPtr value) =>
+            IntPtr.Size == 8 ? SetWindowLongPtr64(hwnd, index, value) : SetWindowLong32(hwnd, index, value);
         [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)] private static extern ushort RegisterClass(ref WindowClass windowClass);
         [DllImport("user32", CharSet = CharSet.Unicode)] private static extern bool UnregisterClass(string name, IntPtr module);
         [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateWindowEx(uint extended, string kind, string title, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr module, IntPtr parameter);
@@ -429,6 +530,12 @@ namespace Brick2Life.Feedback
         [DllImport("user32")] private static extern int FillRect(IntPtr dc, ref NativeRect rect, IntPtr brush);
         [DllImport("user32", CharSet = CharSet.Unicode)] private static extern int DrawText(IntPtr dc, string text, int count, ref NativeRect rect, uint format);
         [DllImport("gdi32")] private static extern IntPtr GetStockObject(int id);
+        [DllImport("gdi32")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32")] private static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32")] private static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int width, int height);
+        [DllImport("gdi32")] private static extern bool DeleteObject(IntPtr item);
+        [DllImport("gdi32")] private static extern bool BitBlt(IntPtr dc, int x, int y, int width, int height, IntPtr source, int sourceX, int sourceY, uint operation);
+        [DllImport("gdi32")] private static extern int ExcludeClipRect(IntPtr dc, int left, int top, int right, int bottom);
         [DllImport("gdi32")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
         [DllImport("gdi32")] private static extern int SetBkMode(IntPtr dc, int mode);
         [DllImport("gdi32")] private static extern int SetStretchBltMode(IntPtr dc, int mode);

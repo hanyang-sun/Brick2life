@@ -17,6 +17,10 @@ namespace Brick2Life.Simulation
     {
         private const int CellSize = 36;
         [Tooltip("布局稳定或图像不可用时的低频检查间隔（秒）。")]
+        private const float PhysicalStableInterval = 0.14f;
+        private const float PhysicalConfirmationInterval = 0.08f;
+        private const float PhysicalMaxFastSamplingSeconds = 2.5f;
+
         [SerializeField] private float interval = 0.8f;
         [Tooltip("RGB 出现待确认布局、首次识别或开战要求新图像时的采样间隔（秒）。")]
         [SerializeField] private float confirmationInterval = 0.12f;
@@ -53,11 +57,13 @@ namespace Brick2Life.Simulation
         private long requestedCaptureSequence = -1;
         private RecognitionSamplingCadence samplingCadence;
         private IProjectionObservationSource projectedLight;
+        private IRealProjectorCommandSource realProjector;
         private Text samplingModeLabel;
         private PhotometricProfile measuredProfile;
         private bool trackingWithoutProjection;
         private IDisposable pauseSuppression;
         private IPhysicalBoardCamera physicalCamera;
+        private PhysicalObservationFilter physicalFilter;
         public bool UsingPhysicalCamera => physicalCamera != null;
         public bool CompensatingProjection => physicalCamera == null && capture != null && !capture.CaptureWithoutProjection;
         public bool RequiresProjectionBlanking => physicalCamera == null && capture != null && capture.CaptureWithoutProjection;
@@ -67,6 +73,7 @@ namespace Brick2Life.Simulation
         public RgbImage LastRecognitionImage { get; private set; }
 
         public void UseProjectedLight(IProjectionObservationSource source) => projectedLight = source;
+        public void UseRealProjector(IRealProjectorCommandSource source) => realProjector = source;
         public void UseMeasuredProfile(PhotometricProfile profile) => measuredProfile = profile ?? throw new ArgumentNullException(nameof(profile));
 
         public void UsePhysicalCamera(IPhysicalBoardCamera source)
@@ -217,6 +224,7 @@ namespace Brick2Life.Simulation
             trackingWithoutProjection = capture.CaptureWithoutProjection;
             tracker = new LayoutChangeTracker(requiredFrames);
             sync = new BoardSyncSession(board.Definition, calibration.CalibrationId);
+            physicalFilter = physicalCamera != null ? new PhysicalObservationFilter() : null;
             LastOutcome = null;
             LastRawScore = null;
             LastStableScore = null;
@@ -224,14 +232,21 @@ namespace Brick2Life.Simulation
             LastError = null;
             confirmedCaptureSequence = -1;
             requestedCaptureSequence = -1;
-            float stableInterval = Mathf.Max(0.05f, interval);
-            samplingCadence = new RecognitionSamplingCadence(stableInterval,
-                Mathf.Clamp(confirmationInterval, 0.05f, stableInterval), Mathf.Max(0.05f, maximumFastSamplingSeconds));
+            samplingCadence = CreateSamplingCadence();
             samplingCadence.RequestFast(Time.realtimeSinceStartupAsDouble);
             primed = false; elapsed = 0;
             // Task C binds to this session so recognition and feedback share one confirmed state.
             Action<BoardSyncSession> rebuilt = SessionRebuilt;
             if (rebuilt != null) rebuilt(sync);
+        }
+
+        private RecognitionSamplingCadence CreateSamplingCadence()
+        {
+            if (physicalCamera != null)
+                return new RecognitionSamplingCadence(PhysicalStableInterval, PhysicalConfirmationInterval, PhysicalMaxFastSamplingSeconds);
+            float stableInterval = Mathf.Max(0.05f, interval);
+            return new RecognitionSamplingCadence(stableInterval,
+                Mathf.Clamp(confirmationInterval, 0.05f, stableInterval), Mathf.Max(0.05f, maximumFastSamplingSeconds));
         }
 
         private void Start()
@@ -254,7 +269,7 @@ namespace Brick2Life.Simulation
             {
                 SetRecognitionPaused(false); RefreshSamplingConfiguration(); SamplingModeChanged?.Invoke();
             }
-            if (!Automatic || board == null || !CanCapture)
+            if (!Automatic || board == null || !board.IsInitialized || samplingCadence == null || calibration == null || !CanCapture)
             { SetRecognitionPaused(false); return; }
             // Pause mode has no capture loop while projection is displayed.
             if (RequiresProjectionBlanking && !RecognitionPaused) return;
@@ -269,7 +284,7 @@ namespace Brick2Life.Simulation
             catch (Exception error)
             {
                 SetRecognitionPaused(false);
-                samplingCadence.Observe(Time.realtimeSinceStartupAsDouble, false, false);
+                samplingCadence?.Observe(Time.realtimeSinceStartupAsDouble, false, false);
                 LastError = error.Message;
                 report = "识别失败：" + error.Message;
                 if (titleText != null) titleText.text = report;
@@ -293,8 +308,34 @@ namespace Brick2Life.Simulation
                 if (!physicalCamera.TryCapture(out RgbImage frame, out GridSample[][] grid, out DateTimeOffset timestamp)) return;
                 captureSequence++;
                 LastRecognitionImage = frame;
-                FrameObservation observation = FixedGridRecognizer.Recognize(board.Definition, frame, grid, calibration,
-                    "pending", "pending", 0, timestamp);
+                FrameObservation observation;
+                if (physicalCamera is IProjectedPhysicalBoardCamera projectedCamera && projectedCamera.SpatialProfile != null)
+                {
+                    CellProjection floorProjection = null;
+                    CellProjection topProjection = null;
+                    realProjector?.TrySampleProjectedCommands(
+                        board.Definition,
+                        calibration,
+                        projectedCamera.TopCalibration ?? calibration,
+                        out floorProjection,
+                        out topProjection);
+                    observation = PhysicalBoardRecognizer.Recognize(
+                        board.Definition,
+                        frame,
+                        projectedCamera.FloorSamples ?? grid,
+                        projectedCamera.TopSamples ?? grid,
+                        calibration,
+                        projectedCamera.SpatialProfile,
+                        floorProjection,
+                        topProjection,
+                        "pending", "pending", 0, timestamp);
+                }
+                else
+                {
+                    observation = FixedGridRecognizer.Recognize(board.Definition, frame, grid, calibration,
+                        "pending", "pending", 0, timestamp);
+                }
+                if (physicalFilter != null) observation = physicalFilter.Filter(observation);
                 ApplyObservation(observation, null);
                 return;
             }
@@ -361,9 +402,10 @@ namespace Brick2Life.Simulation
                 if (applied != null) applied(update);
             }
             LastError = null;
+            bool hasPendingPhysical = physicalFilter != null && physicalFilter.HasPendingChanges;
             samplingCadence.Observe(Time.realtimeSinceStartupAsDouble,
-                step.Confirmable && confirmedCaptureSequence >= requestedCaptureSequence,
-                observation.Accepted && step.Streak > 0);
+                step.Confirmable && confirmedCaptureSequence >= requestedCaptureSequence && !hasPendingPhysical,
+                observation.Accepted && (step.Streak > 0 || (physicalCamera != null && (hasPendingPhysical || !step.Confirmable))));
             Publish(observation, step);
         }
 
