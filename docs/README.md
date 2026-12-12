@@ -6,6 +6,8 @@
 
 | 文档 | 用途 |
 | --- | --- |
+| [全项目改进建议](project-improvements.md) | 按玩家操作流程安排改进优先级与验收场景 |
+| [Windows 实体相机接入](physical-board-quickstart.md) | 取色、投影光度校准、升级与重新标定 |
 | [架构与状态归属](architecture.md) | 模块依赖、确认合同、B/C 调用链 |
 | [B 识别手册](task-b-recognition-guide.md) | 两种模式、固定采样、颜色恢复、稳定确认及限制 |
 | [C 反馈手册](task-c-feedback-guide.md) | 关卡映射、投影生成、安装与验收入口 |

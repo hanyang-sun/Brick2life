@@ -231,6 +231,7 @@ public static class PhysicalBoardLoopChecks
                 yield return null;
             }
         }
+        VerifyPhotometricPersistence(rig, monitor, board.Definition.CellCount);
 #endif
         Check(BoardPlaneMap.TryCreate(Corners, out BoardPlaneMap map), "Trapezoid must calibrate.");
         Check((map.Map(0, 0) - Corners[0]).magnitude < 0.00001f &&
@@ -273,6 +274,84 @@ public static class PhysicalBoardLoopChecks
     private static bool Bright(Color32 color) => color.r > 18 || color.g > 18 || color.b > 18;
 
 #if UNITY_EDITOR_WIN
+    private static void VerifyPhotometricPersistence(PhysicalBoardRig rig, SimulationVisionMonitor monitor, int cells)
+    {
+        if (UnityEngine.Application.productName != "Brick2LifePhysicalBoardChecks")
+            throw new InvalidOperationException("Run calibration tests with the isolated validation project.");
+        const string cameraKey = "Brick2Life.PhysicalCamera.v1";
+        const string reviewKey = "Brick2Life.CameraDriverReview.v1";
+        const string legacyKey = "Brick2Life.PhysicalPhotometric.v1";
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        void Set(object target, string name, object value) =>
+            target.GetType().GetField(name, flags).SetValue(target, value);
+        void Invoke(string method, params object[] args) =>
+            typeof(PhysicalBoardRig).GetMethod(method, flags).Invoke(rig, args);
+        var camera = new PhysicalBoardCamera();
+        Set(camera, "<DeviceName>k__BackingField", "TestCamera");
+        Set(camera, "<FrameSequence>k__BackingField", 1L);
+        Set(camera, "lastFrameAt", Time.realtimeSinceStartupAsDouble);
+        Set(camera, "rawWidth", 640);
+        Set(camera, "rawHeight", 480);
+        Set(rig, "cameraInput", camera);
+        void SaveColors()
+        {
+            Set(rig, "colorCount", 2);
+            Set(rig, "hasBoardColor", true);
+            Set(rig, "boardColor", new Color32(130, 130, 130, 255));
+            Invoke("ApplyCameraSettings", true);
+        }
+        void Measure(double whiteLevel)
+        {
+            Set(rig, "photometricBlack", Enumerable.Repeat(new Color32(130, 130, 130, 255), cells).ToArray());
+            Set(rig, "photometricWhite", Enumerable.Repeat(new Color32(205, 205, 205, 255), cells).ToArray());
+            Set(rig, "photometricWhiteLevel", whiteLevel);
+        }
+        try
+        {
+            PlayerPrefs.DeleteKey(reviewKey);
+            Corners.CopyTo((Vector2[])typeof(PhysicalBoardRig).GetField("cameraCorners", flags).GetValue(rig), 0);
+            Set(rig, "cornerCount", 4);
+            var colors = (Color32[])typeof(PhysicalBoardRig).GetField("cameraColors", flags).GetValue(rig);
+            colors[0] = new Color32(170, 40, 40, 255);
+            colors[1] = new Color32(40, 170, 40, 255);
+            Measure(0.35);
+            SaveColors();
+            Set(rig, "photometricBlack", null);
+            Set(rig, "photometricWhite", null);
+            Invoke("RestoreCameraSettings");
+            Check(camera.SpatialProfile?.WhiteCommandLevel == 0.35, "An unchanged setup must reload its measured profile.");
+            // Leave a matching standalone table behind, as an upgrade from the old format would.
+            PlayerPrefs.SetString(legacyKey, PlayerPrefs.GetString(cameraKey));
+            PlayerPrefs.SetString(reviewKey, "{\"device\":\"TestCamera\",\"geometryChanged\":false}");
+            Invoke("RestoreCameraSettings");
+            SaveColors();
+            Check(!PlayerPrefs.HasKey(reviewKey) && camera.SpatialProfile?.WhiteCommandLevel == 1.0,
+                "Saving just colors after driver changes must use the basic profile.");
+            Invoke("RestoreCameraSettings");
+            Check(camera.SpatialProfile?.WhiteCommandLevel == 1.0,
+                "Reopening must not bring back the old black and white measurements.");
+            Measure(0.42);
+            SaveColors();
+            Invoke("RestoreCameraSettings");
+            Check(camera.SpatialProfile?.WhiteCommandLevel == 0.42, "New measurements must survive a reconnect.");
+            PlayerPrefs.SetString(reviewKey, "{\"device\":\"TestCamera\",\"geometryChanged\":true}");
+            Invoke("RestoreCameraSettings");
+            Check((int)typeof(PhysicalBoardRig).GetField("cornerCount", flags).GetValue(rig) == 0 &&
+                typeof(PhysicalBoardRig).GetField("photometricBlack", flags).GetValue(rig) == null,
+                "A geometry change requires both new corners and new measurements.");
+        }
+        finally
+        {
+            Set(rig, "cameraInput", null);
+            monitor.UsePhysicalCamera(null);
+            camera.Dispose();
+            PlayerPrefs.DeleteKey(cameraKey);
+            PlayerPrefs.DeleteKey(reviewKey);
+            PlayerPrefs.DeleteKey(legacyKey);
+            PlayerPrefs.Save();
+        }
+    }
+
     private static IEnumerator VerifyDriver(PhysicalBoardRig rig, IntPtr owner, string device, BindingFlags flags)
     {
         var camera = (PhysicalBoardCamera)typeof(PhysicalBoardRig).GetField("cameraInput", flags).GetValue(rig);

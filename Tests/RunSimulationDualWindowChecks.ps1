@@ -43,6 +43,12 @@ if (Test-Path -LiteralPath $realProjectorChecks) {
 foreach ($file in @('ProjectVersion.txt','ProjectSettings.asset','QualitySettings.asset','GraphicsSettings.asset','TagManager.asset','InputManager.asset')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot ('ProjectSettings\' + $file)) -Destination (Join-Path $runPath ('ProjectSettings\' + $file)) -Force
 }
+if ($CheckClass -eq 'PhysicalBoardLoopChecks') {
+    # Keep synthetic calibration data out of the application's PlayerPrefs.
+    $settings = Join-Path $runPath 'ProjectSettings\ProjectSettings.asset'
+    $isolated = (Get-Content -LiteralPath $settings -Raw) -replace '(?m)^  productName: .*$', '  productName: Brick2LifePhysicalBoardChecks'
+    [IO.File]::WriteAllText($settings, $isolated, [Text.UTF8Encoding]::new($false))
+}
 $manifest = Get-Content -LiteralPath (Join-Path $repoRoot 'Packages\manifest.json') -Raw | ConvertFrom-Json
 $manifest.dependencies.PSObject.Properties.Remove('com.unity.multiplayer.center')
 [IO.File]::WriteAllText((Join-Path $runPath 'Packages\manifest.json'), ($manifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
