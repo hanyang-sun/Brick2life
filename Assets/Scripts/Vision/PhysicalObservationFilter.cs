@@ -89,7 +89,7 @@ namespace Brick2Life.Vision
             int unknownCount = 0, changes = 0;
             for (int i = 0; i < count; i++)
             {
-                BoardCell cell = raw.Cells[i].State;
+                BoardCell cell = Evidence(raw.Cells[i], committed[i]);
                 if (!cell.IsKnown) unknownCount++;
                 else if (committed[i].IsKnown && !cell.SameContent(committed[i])) changes++;
             }
@@ -112,8 +112,8 @@ namespace Brick2Life.Vision
                 if (framesSinceCommit[i] < 10000) framesSinceCommit[i]++;
                 if (framesSinceRemoval[i] < 10000) framesSinceRemoval[i]++;
                 ObservedCell rawCell = raw.Cells[i];
-                BoardCell rawState = rawCell.State;
                 BoardCell current = committed[i];
+                BoardCell rawState = Evidence(rawCell, current);
 
                 if (rawState.SameContent(current))
                 {
@@ -139,7 +139,9 @@ namespace Brick2Life.Vision
                     else
                     {
                         // Expose the unknown after the grace period without weakening removal hysteresis.
-                        filtered[i] = rawCell;
+                        filtered[i] = rawCell.State.IsKnown
+                            ? new ObservedCell(BoardCell.Unknown, 0, "投影高光遮住积木，等待底色。")
+                            : rawCell;
                     }
                     continue;
                 }
@@ -219,6 +221,12 @@ namespace Brick2Life.Vision
                 raw.CalibrationId,
                 filtered);
         }
+
+        // A projected white patch can be compatible with an empty table without showing any
+        // table color. Repetition alone can never turn zero evidence into a confirmed removal.
+        private static BoardCell Evidence(ObservedCell sample, BoardCell previous) =>
+            previous.Occupancy == Occupancy.Occupied && sample.State.Occupancy == Occupancy.Empty &&
+            sample.Confidence == 0 ? BoardCell.Unknown : sample.State;
 
         private bool WaitForLargeChange(FrameObservation raw, bool large)
         {

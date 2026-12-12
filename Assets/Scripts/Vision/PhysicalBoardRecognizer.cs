@@ -25,7 +25,8 @@ namespace Brick2Life.Vision
         {
             Unknown = -2,
             Empty = -1,
-            Clipped = -3
+            Clipped = -3,
+            ProjectedGlare = -4
         }
 
         private sealed class BrickTarget
@@ -161,9 +162,9 @@ namespace Brick2Life.Vision
             out bool sawBoard)
         {
             EvaluateSamples(image, topSamples, cell, targets, profile, topProjection, topLocalProj, maxEmptyChroma, minMargin,
-                out int topInside, out int topEmpty, out int topUnknown, out int topClipped, out int[] topVotes);
+                out int topInside, out int topEmpty, out int topUnknown, out int topClipped, out int topGlare, out int[] topVotes);
 
-            int floorInside, floorEmpty, floorUnknown, floorClipped;
+            int floorInside, floorEmpty, floorUnknown, floorClipped, floorGlare;
             int[] floorVotes;
             if (samePlane)
             {
@@ -171,12 +172,13 @@ namespace Brick2Life.Vision
                 floorEmpty = topEmpty;
                 floorUnknown = topUnknown;
                 floorClipped = topClipped;
+                floorGlare = topGlare;
                 floorVotes = topVotes;
             }
             else
             {
                 EvaluateSamples(image, floorSamples, cell, targets, profile, floorProjection, floorLocalProj, maxEmptyChroma, minMargin,
-                    out floorInside, out floorEmpty, out floorUnknown, out floorClipped, out floorVotes);
+                    out floorInside, out floorEmpty, out floorUnknown, out floorClipped, out floorGlare, out floorVotes);
             }
 
             sawBoard = topInside > 0 || floorInside > 0;
@@ -203,6 +205,13 @@ namespace Brick2Life.Vision
             if (topEnough && hasStrongProjection && bestTop >= 0)
             {
                 int secondTopVotes = SecondBestCount(topVotes, bestTop);
+                // Glare carries no reliable surface color. Require a consistent strip of surviving
+                // samples (at least one row on the 7x7 camera grid), never a lone colored speck.
+                int readable = topInside - topGlare;
+                int minStrip = Math.Max(3, (int)Math.Ceiling(Math.Sqrt(topInside)));
+                if (topGlare > 0 && bestTopVotes >= minStrip && bestTopVotes * 3 >= readable * 2)
+                    return new ObservedCell(new BoardCell(Occupancy.Occupied, targets[bestTop].Id),
+                        (double)bestTopVotes / topSamples.Length);
                 int occludedBrickNeeded = Math.Max(2, (int)Math.Ceiling(topInside * ProjectedBrickMinFraction));
                 if (topInside == 1) occludedBrickNeeded = 1;
                 if (bestTopVotes >= occludedBrickNeeded &&
@@ -211,7 +220,10 @@ namespace Brick2Life.Vision
                     return new ObservedCell(new BoardCell(Occupancy.Occupied, targets[bestTop].Id), (double)bestTopVotes / topSamples.Length);
             }
 
-            if (floorEnough && topClipped < neededTop && floorEmpty >= neededFloor && floorEmpty > bestFloorVotes && floorEmpty > floorUnknown)
+            // A real removal can leave a projected highlight on the table. Count that light
+            // only after checking surviving brick evidence, and never as confidence in removal.
+            int floorSupport = floorEmpty + floorGlare;
+            if (floorEnough && topClipped < neededTop && floorSupport >= neededFloor && floorSupport > bestFloorVotes && floorSupport > floorUnknown)
                 return new ObservedCell(BoardCell.Empty, (double)floorEmpty / floorSamples.Length);
 
             bool hasActiveProjection = Math.Max(floorLocalProj.R, Math.Max(floorLocalProj.G, floorLocalProj.B)) >= 0.015 ||
@@ -241,12 +253,14 @@ namespace Brick2Life.Vision
             out int empty,
             out int unknown,
             out int clipped,
+            out int glare,
             out int[] votes)
         {
             inside = 0;
             empty = 0;
             unknown = 0;
             clipped = 0;
+            glare = 0;
             votes = new int[targets.Length];
             if (samples == null) return;
 
@@ -269,6 +283,7 @@ namespace Brick2Life.Vision
                     minMargin);
                 if (result >= 0) votes[result]++;
                 else if (result == (int)PixelClass.Empty) empty++;
+                else if (result == (int)PixelClass.ProjectedGlare) glare++;
                 else if (result == (int)PixelClass.Clipped) { clipped++; unknown++; }
                 else unknown++;
             }
@@ -322,7 +337,7 @@ namespace Brick2Life.Vision
                         targets, maxEmptyChroma, minMargin, out int clippedSpecBrick))
                     return clippedSpecBrick;
                 if (localProjMax >= 0.08 && minAmbRatio >= 0.65)
-                    return (int)PixelClass.Empty;
+                    return (int)PixelClass.ProjectedGlare;
                 return (int)PixelClass.Clipped;
             }
 

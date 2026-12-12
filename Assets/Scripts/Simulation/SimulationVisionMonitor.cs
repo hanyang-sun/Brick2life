@@ -423,9 +423,13 @@ namespace Brick2Life.Simulation
                 {
                     var cells = new ObservedCell[board.Definition.CellCount];
                     for (int i = 0; i < cells.Length; i++)
-                        cells[i] = observation.Cells[i].Reason != "投影过曝。" && floor.Cells[i].State.Occupancy == Occupancy.Empty &&
-                            (observation.Cells[i].State.Occupancy == Occupancy.Unknown || floor.Cells[i].Confidence > observation.Cells[i].Confidence)
-                            ? floor.Cells[i] : observation.Cells[i];
+                    {
+                        // Perspective separates the two footprints, especially at the edges. An empty
+                        // floor beside a visible brick cannot outvote its independently recognized top.
+                        ObservedCell top = observation.Cells[i];
+                        cells[i] = top.State.Occupancy == Occupancy.Unknown && top.Reason != "投影过曝。" &&
+                            floor.Cells[i].State.Occupancy == Occupancy.Empty ? floor.Cells[i] : top;
+                    }
                     observation = new FrameObservation(board.Definition, "pending", "pending", 0, image.CapturedAtUtc, calibration.CalibrationId, cells);
                 }
             }

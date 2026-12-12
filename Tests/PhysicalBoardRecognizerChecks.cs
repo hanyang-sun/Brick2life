@@ -30,6 +30,7 @@ internal static class PhysicalBoardRecognizerChecks
         CheckProjectionTimeline(Check);
         CheckObservationFilterTemporalStability(Check);
         CheckGlossyBrickUnderBrightRingAndRedBounce(Check);
+        CheckStationaryBrickProjectionLoop(Check);
         Console.WriteLine($"PHYSICAL_BOARD_RECOGNIZER_CHECKS_PASSED: {assertions} assertions.");
     }
 
@@ -749,6 +750,70 @@ internal static class PhysicalBoardRecognizerChecks
             check(guarded.Cells[10].State.ColorId == "red",
                 "Oscillation-guarded brick must hold steady across >= 13 empty frames.");
         }
+    }
+
+    private static void CheckStationaryBrickProjectionLoop(Action<bool, string> check)
+    {
+        var board = Board();
+        var colors = new[] { new ColorSwatch("red", new RgbColor(114, 11, 13)), new ColorSwatch("green", new RgbColor(11, 87, 34)) };
+        var background = new RgbColor(182, 175, 176);
+        var cal = new VisionCalibration("feedback", background, colors, surfaceY: 0, inset: .24, samplesPerAxis: 7);
+        var profile = SpatialPhotometricProfile.Fit(cal.CalibrationId, new LinearRgb(0, 0, 0),
+            Enumerable.Repeat(background, 100).ToArray(), Enumerable.Repeat(new RgbColor(218, 218, 232), 100).ToArray(),
+            colors, new[] { 9, 46 }, whiteCommandLevel: Math.Pow(.6, 2.2));
+        const int cell = 52;
+        FrameObservation Capture(int glareSamples, bool removed, int swatch = 1)
+        {
+            var samples = new GridSample[100][];
+            var commands = new double[100][];
+            var image = new RgbImage(70, 70, new byte[70 * 70 * 3]);
+            for (int i = 0; i < 100; i++)
+            {
+                samples[i] = new GridSample[49];
+                commands[i] = new double[49];
+                for (int s = 0; s < 49; s++)
+                {
+                    int x = i % 10 * 7 + s % 7, y = i / 10 * 7 + s / 7;
+                    samples[i][s] = new GridSample(i % 10, i / 10, x, y, true);
+                    bool glare = i == cell && s < glareSamples;
+                    commands[i][s] = glare ? 1 : 0;
+                    RgbColor c = glare ? new RgbColor(255, 255, 255) :
+                        i == cell && !removed ? colors[swatch].Value : background;
+                    image.SetPixel(x, y, c.R, c.G, c.B);
+                }
+            }
+            var projection = CellProjection.FromSamples(commands, commands, commands);
+            return PhysicalBoardRecognizer.Recognize(board, image, samples, samples, cal, profile, projection, projection,
+                "fixture", "stationary", 1, When);
+        }
+        var dark = Capture(0, false);
+        var lit = Capture(42, false);
+        var washedOut = Capture(49, false);
+        var removed = Capture(42, true);
+        check(Capture(42, false, 0).Cells[cell].State.ColorId == "red", "A red tower also survives projected glare.");
+        check(Capture(48, false).Cells[cell].State.Occupancy != Occupancy.Occupied, "One surviving speck cannot create a brick.");
+        var filter = new PhysicalObservationFilter();
+        var tracker = new LayoutChangeTracker(3);
+        bool visible = false;
+        void Tick(FrameObservation input)
+        {
+            var candidate = filter.Filter(input);
+            if (filter.HasPendingChanges) { tracker.DiscardCandidate(); return; }
+            var step = tracker.Observe(candidate);
+            if (step.Confirmable) visible = step.StableCells[cell].ColorId == "green";
+        }
+        for (int f = 0; f < 6; f++) Tick(dark);
+        check(visible, "Unlit wall must be recognized before the projector turns on.");
+        for (int f = 0; f < 100; f++) Tick(visible ? lit : dark);
+        check(visible && tracker.Events.Count == 0, "Stationary wall flicker: " +
+            string.Join(",", tracker.Events.Select(e => e.Kind)) + " lit=" + lit.Cells[cell].State.Occupancy);
+        for (int f = 0; f < 40; f++) Tick(washedOut);
+        check(visible && tracker.Events.Count == 0 && filter.HasPendingChanges,
+            "An entirely washed-out cell must not count as positive evidence of removal.");
+        for (int f = 0; f < 5; f++) Tick(lit);
+        check(visible && !filter.HasPendingChanges && tracker.Events.Count == 0, "Recovered color must not emit another add.");
+        for (int f = 0; f < 32; f++) Tick(removed);
+        check(!visible && tracker.Events.Count == 1, "A real removal must still clear the projected wall.");
     }
 
     private static void CheckGlossyBrickUnderBrightRingAndRedBounce(Action<bool, string> check)

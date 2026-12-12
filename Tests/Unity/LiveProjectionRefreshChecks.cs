@@ -10,6 +10,7 @@ using Brick2Life.Core;
 using Brick2Life.Editor;
 using Brick2Life.Feedback;
 using Brick2Life.Simulation;
+using Brick2Life.Vision;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -178,8 +179,89 @@ public static class LiveProjectionRefreshChecks
         Check(result.immediateConfirmations >= 6, "Running, paused and between-wave changes did not exercise immediate confirmation callbacks.");
         monitor.UpdateApplied -= confirmedObserver;
         confirmedObserver = null;
+        yield return VerifyStationaryBricks();
         yield return VerifyLocalOverlap();
         yield return VerifyProjectionInput();
+    }
+
+    private sealed class FlatLight : IProjectionObservationSource
+    {
+        public void GetObservationLighting(BoardDefinition definition, VisionCalibration cal, SimulationObservationImage image,
+            out PhotometricProfile profile, out CellProjection projection)
+        {
+            profile = PhotometricProfile.Create(cal.CalibrationId, true, default, new LinearRgb(1, 1, 1), default,
+                new LinearRgb(1, 1, 1), cal.Colors.Select(c => new LinearRgb(c.Value.R / 255d, c.Value.G / 255d, c.Value.B / 255d)).ToArray(), 1);
+            var zeros = new double[definition.CellCount];
+            projection = CellProjection.Continuous(zeros, zeros, zeros);
+        }
+    }
+
+    private static void VerifyTopAgainstFloor()
+    {
+        // Replay the actual camera geometry. On a peripheral cell the two sampling grids are disjoint.
+        var capture = Object.FindFirstObjectByType<SimulationCameraCapture>();
+        var light = Object.FindFirstObjectByType<SimulationProjectedLight>();
+        var image = capture.CaptureObservationImage();
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var cal = (VisionCalibration)typeof(SimulationVisionMonitor).GetField("calibration", flags).GetValue(monitor);
+        var analyze = typeof(SimulationVisionMonitor).GetMethod("AnalyzeImage", flags);
+        var samples = capture.BuildTopSamples(board.Definition, cal, image.Width, image.Height);
+        int cell = Enumerable.Range(0, 10).First(i => !controller.Round.IsReserved(i, 0));
+        var green = cal.Colors.First(c => c.Id == "green").Value;
+        void Replay(int votes)
+        {
+            for (int i = 0; i < image.Rgb.Length; i++) image.Rgb[i] = 180;
+            for (int i = 0; i < votes; i++)
+            {
+                var p = samples[cell][i];
+                int offset = ((int)(p.PixelY + .5) * image.Width + (int)(p.PixelX + .5)) * 3;
+                image.Rgb[offset] = green.R;
+                image.Rgb[offset + 1] = green.G;
+                image.Rgb[offset + 2] = green.B;
+            }
+            for (int f = 0; f < 3; ++f) analyze.Invoke(monitor, new object[] { image });
+        }
+        try
+        {
+            monitor.UseProjectedLight(new FlatLight());
+            Replay(9);
+            Check(Matches(new GridPoint(cell, 0), "green"), "Edge wall baseline failed.");
+            Replay(6);
+            Check(Matches(new GridPoint(cell, 0), "green"), "A clear floor sample overrode an occupied brick top.");
+            Replay(9);
+            Check(Matches(new GridPoint(cell, 0), "green"), "Restored wall disappeared.");
+            Replay(0);
+            Check(Matches(new GridPoint(cell, 0), null), "Removal must still propagate.");
+        }
+        finally { monitor.UseProjectedLight(light); }
+    }
+
+    private static IEnumerator VerifyStationaryBricks()
+    {
+        monitor.Automatic = false;
+        VerifyTopAgainstFloor();
+        var capture = Object.FindFirstObjectByType<SimulationCameraCapture>();
+        for (int parity = 0; parity < 2; ++parity)
+        {
+            foreach (var brick in board.Bricks.ToArray()) board.TryDelete(brick.BrickId);
+            for (int y = 0; y < 10; ++y)
+                for (int x = 0; x < 10; ++x)
+                    if ((x + y) % 2 == parity && !controller.Round.IsReserved(x, y))
+                        Check(board.TryAdd(x, y, x % 2 == 0 ? "green" : "red", out _), "Cannot prepare stationary layout.");
+            yield return null;
+            capture.CaptureWithoutProjection = true;
+            for (int i = 0; i < 3; ++i) monitor.AnalyzeOnce();
+            capture.CaptureWithoutProjection = false;
+            long stableVersion = monitor.Session.Confirmed.Version;
+            Check(monitor.LastStableScore?.ExactMatches == 100, "Clean stationary baseline failed.");
+            for (int i = 0; i < 12; ++i)
+            {
+                monitor.AnalyzeOnce();
+                Check(monitor.Session.Confirmed.Version == stableVersion, $"Unmoved layout {parity} changed on frame {i}.");
+                yield return null;
+            }
+        }
+        monitor.Automatic = true;
     }
 
     private static void SaveRecognitionInput()
