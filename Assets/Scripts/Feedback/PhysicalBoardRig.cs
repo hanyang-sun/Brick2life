@@ -35,6 +35,8 @@ namespace Brick2Life.Feedback
             public Color32[] tableBlack;
             public Color32[] tableWhite;
             public double whiteCommandLevel;
+            public double delaySeconds;
+            public int delayDisplay, delayFps;
         }
 
         [Serializable]
@@ -74,6 +76,8 @@ namespace Brick2Life.Feedback
         private readonly int[] swatchCells = { -1, -1 };
         private Color32[] photometricBlack, photometricWhite;
         private double photometricWhiteLevel = 1.0;
+        private double delaySeconds;
+        private int delayDisplay;
         private Color32 boardColor;
         private int cameraPick = -1, cornerCount, colorCount;
         private double nextPreviewAt, previewRateAt, shownFps;
@@ -100,7 +104,14 @@ namespace Brick2Life.Feedback
         {
             UpdateDriverDialog();
             cameraInput?.Poll();
-            if (cameraInput != null && cameraInput.HasLiveFrame && !readCameraSettings)
+            if (cameraInput != null && cameraInput.FormatChanged && readCameraSettings)
+            {
+                FinishPhotometricCalibration("相机画面格式已变，请重新标定。");
+                readCameraSettings = false;
+                ResetCalibrationDraft();
+                window?.SetMarkers(cameraCorners, 0);
+            }
+            if (cameraInput != null && !cameraInput.FormatChanged && cameraInput.HasLiveFrame && !readCameraSettings)
             {
                 readCameraSettings = true;
                 RestoreCameraSettings();
@@ -138,6 +149,14 @@ namespace Brick2Life.Feedback
                 Vector2Int request = CaptureSizes[stream.size];
                 instructions = $"当前请求 {request.x}×{request.y} / {FrameRates[stream.capture]} fps · 预览上限 {FrameRates[stream.preview]} fps";
             }
+            if (cameraInput?.Ready == true && photometricBlack != null && vision?.PhysicalHoldReason == null)
+                status += delaySeconds > 0 ? $" · 延迟约 {delaySeconds * 1000:0} ms" : " · 延迟未测出";
+            if (cameraPick < 0 && !window.ParametersVisible && cameraInput?.Ready == true && vision != null &&
+                vision.PhysicalHoldReason != null && projectorAlignment == null && photometricCalibration == null)
+                instructions = vision.PhysicalHoldReason;
+            if (cameraInput?.Reconnecting == true) instructions = "USB 相机断流，正在尝试重新连接同名设备。";
+            else if (cameraInput?.Calibration != null && !live) instructions = "等待 USB 相机恢复，保留已确认布局。";
+            else if (cameraInput?.FormatChanged == true && cameraPick < 0) instructions = "画面格式已变，请重新标定四角、光度和颜色。";
             if (driverNotice != null) instructions = driverNotice;
             window.SetControls(active, canConfigure, canPick, canPick && CanSaveCalibration,
                 string.IsNullOrEmpty(status) ? instructions : status + "\n" + instructions);
@@ -428,6 +447,8 @@ namespace Brick2Life.Feedback
         {
             photometricBlack = photometricWhite = null;
             photometricWhiteLevel = 1.0;
+            delaySeconds = 0;
+            delayDisplay = -1;
         }
 
         private void OnDestroy()
@@ -572,6 +593,8 @@ namespace Brick2Life.Feedback
             RgbColor[] black = photometricCalibration.TableBlack;
             RgbColor[] white = photometricCalibration.TableWhite;
             double whiteLevel = photometricCalibration.WhiteCommandLevel;
+            double measuredDelay = photometricCalibration.DelaySeconds;
+            int measuredDisplay = photometricCalibration.TargetDisplay;
             photometricCalibration.Dispose();
             photometricCalibration = null;
             if (vision != null) vision.Automatic = automaticBeforePhotometric;
@@ -585,11 +608,12 @@ namespace Brick2Life.Feedback
             photometricBlack = ToColor32Array(black);
             photometricWhite = ToColor32Array(white);
             photometricWhiteLevel = whiteLevel;
+            delaySeconds = measuredDelay;
+            delayDisplay = measuredDisplay;
 
             if (CanSaveCalibration)
             {
-                ApplyCameraSettings(true);
-                if (cameraInput.SpatialProfile != null && photometricBlack != null)
+                if (ApplyCameraSettings(true) && cameraInput.SpatialProfile != null && photometricBlack != null)
                 {
                     int dirty = cameraInput.SpatialProfile.ContaminatedCellCount;
                     message = dirty > 0
@@ -646,6 +670,12 @@ namespace Brick2Life.Feedback
                     photometricBlack = saved.tableBlack;
                     photometricWhite = saved.tableWhite;
                     photometricWhiteLevel = saved.whiteCommandLevel;
+                    if (saved.delayFps == FrameRates[stream.capture] && saved.delaySeconds > 0 &&
+                        saved.delaySeconds <= ProjectionTimeline.MaxDelay)
+                    {
+                        delaySeconds = saved.delaySeconds;
+                        delayDisplay = saved.delayDisplay;
+                    }
                 }
                 cornerCount = 4; colorCount = 2;
                 hasBoardColor = saved.hasBackground;
@@ -655,7 +685,7 @@ namespace Brick2Life.Feedback
             else message = "请标定棋盘四角、红绿色样和棋盘底色。";
         }
 
-        private void ApplyCameraSettings(bool save)
+        private bool ApplyCameraSettings(bool save)
         {
             try
             {
@@ -692,6 +722,7 @@ namespace Brick2Life.Feedback
                 cameraInput.Configure(board.Definition, cameraCorners, swatches,
                     hasBoardColor ? new RgbColor(boardColor.r, boardColor.g, boardColor.b) : (RgbColor?)null,
                     spatialProfile);
+                cameraInput.SetProjectionTiming(delaySeconds, delayDisplay);
                 vision.UsePhysicalCamera(cameraInput);
                 if (save)
                 {
@@ -704,7 +735,8 @@ namespace Brick2Life.Feedback
                         hasBackground = hasBoardColor, background = boardColor,
                         tableBlack = spatialProfile != null ? photometricBlack : null,
                         tableWhite = spatialProfile != null ? photometricWhite : null,
-                        whiteCommandLevel = spatialProfile != null ? photometricWhiteLevel : 0
+                        whiteCommandLevel = spatialProfile != null ? photometricWhiteLevel : 0,
+                        delaySeconds = delaySeconds, delayDisplay = delayDisplay, delayFps = FrameRates[stream.capture]
                     });
                 }
                 if (save && Load<DriverReview>(DriverReviewPreferences)?.device == cameraInput.DeviceName)
@@ -722,8 +754,9 @@ namespace Brick2Life.Feedback
                                 : $"相机与 100 格投影光度已标定。{sep}")
                             : $"相机已标定（建议执行「投影光度校准」）。{sep}")
                         : "旧标定已载入。点「取棋盘底色」补采，再保存。";
+                return true;
             }
-            catch (Exception error) { message = error.Message; }
+            catch (Exception error) { message = error.Message; return false; }
         }
 
         private static string FormatSeparationSummary(SpatialPhotometricProfile profile)

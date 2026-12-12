@@ -58,11 +58,13 @@ namespace Brick2Life.Battle
         // Unnormalized direction to the next distinct waypoint on this enemy's route.
         public double HeadingX { get; }
         public double HeadingY { get; }
+        public bool PendingReroute { get; }
         public EnemyState(int id, double x, double y, double progress, int health, int spawnIndex,
-            double headingX = 0, double headingY = 0)
+            double headingX = 0, double headingY = 0, bool pendingReroute = false)
         {
             Id = id; X = x; Y = y; RouteProgress = progress; Health = health; SpawnIndex = spawnIndex;
             HeadingX = headingX; HeadingY = headingY;
+            PendingReroute = pendingReroute;
         }
     }
 

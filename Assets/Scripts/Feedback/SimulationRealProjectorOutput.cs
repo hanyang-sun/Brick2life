@@ -45,7 +45,15 @@ namespace Brick2Life.Feedback
         private int activePlayerDisplay = -1;
         private Texture cameraAlignmentPattern;
         private Texture2D commandReadback;
-        private double lastActiveBlitTime = double.NegativeInfinity;
+        private bool trackCamera, hasProjected;
+        private readonly ProjectionTimeline timeline = new ProjectionTimeline();
+        private readonly CommandFrame[] history = new CommandFrame[ProjectionTimeline.Capacity];
+        private struct CommandFrame
+        {
+            public RenderTexture texture;
+            public Rect rect;
+            public bool screenAligned, flipX;
+        }
 
         internal double CameraAlignmentPatternShownAt { get; private set; } = double.PositiveInfinity;
         public bool ShowingCameraAlignmentPattern => cameraAlignmentPattern != null;
@@ -72,6 +80,7 @@ namespace Brick2Life.Feedback
             {
                 if (outputEnabled == value) return;
                 outputEnabled = value;
+                if (!value) ReleaseHistory();
                 SyncPlayerDisplayCamera();
                 NotifyChanged();
             }
@@ -172,11 +181,14 @@ namespace Brick2Life.Feedback
 
         private void OnEnable()
         {
+            Display.onDisplaysUpdated += SyncPlayerDisplayCamera;
             SyncPlayerDisplayCamera();
         }
 
         private void OnDisable()
         {
+            Display.onDisplaysUpdated -= SyncPlayerDisplayCamera;
+            ReleaseHistory();
             draggingPlayerCorner = false;
             if (playerOutputCamera != null) playerOutputCamera.enabled = false;
             activePlayerDisplay = -1;
@@ -237,6 +249,7 @@ namespace Brick2Life.Feedback
 
         internal void ShowCameraAlignmentPattern(Texture pattern)
         {
+            timeline.Clear();
             cameraAlignmentPattern = pattern;
             CameraAlignmentPatternShownAt = double.PositiveInfinity;
         }
@@ -444,7 +457,6 @@ namespace Brick2Life.Feedback
             {
                 bool suppressed = ProjectionCaptureGate.IsSuppressed;
                 bool active = isActiveAndEnabled && outputEnabled && !suppressed;
-                if (active && !gridOnly) lastActiveBlitTime = Time.realtimeSinceStartupAsDouble;
                 bool validTransforms = config.TryBuildTransforms(out Homography3x3 screenToBoard, out Homography3x3 boardToSourceUv);
                 if (!validTransforms)
                 {
@@ -494,6 +506,17 @@ namespace Brick2Life.Feedback
                 warpMaterial.SetVector("_ScreenParamsInv", new Vector4(1f / w, 1f / h, w / h, 0));
 
                 Graphics.Blit(sourceTexture, destination, warpMaterial);
+                if (active) hasProjected = true;
+                if (trackCamera)
+                {
+                    if (active && validTransforms && !gridOnly && !showTestGrid && !calibrationMode &&
+                        projectedLight != null && projectedLight.CalibrationPattern == null && sourceTexture != null)
+                    {
+                        try { RememberCommand(sourceTexture, sourceRect, screenAligned, screenFlipX); }
+                        catch { timeline.Clear(); throw; }
+                    }
+                    else timeline.Clear();
+                }
             }
             finally
             {
@@ -519,6 +542,7 @@ namespace Brick2Life.Feedback
         public void SyncPlayerDisplayCamera()
         {
             if (UnityApp.isEditor || UnityApp.isBatchMode) return;
+            timeline.Clear();
             if (!isActiveAndEnabled || !outputEnabled || Display.displays == null ||
                 targetDisplayIndex < 1 || targetDisplayIndex >= Display.displays.Length)
             {
@@ -626,52 +650,81 @@ namespace Brick2Life.Feedback
             return m;
         }
 
-        public bool TrySampleProjectedCommands(
+        public void TrackCamera(bool enabled)
+        {
+            trackCamera = enabled;
+            timeline.Clear();
+            if (!enabled) ReleaseHistory();
+        }
+
+        private void ReleaseHistory()
+        {
+            timeline.Clear();
+            for (int i = 0; i < history.Length; ++i)
+            {
+                if (history[i].texture != null) RenderTexture.ReleaseTemporary(history[i].texture);
+                history[i] = default;
+            }
+        }
+
+        private void RememberCommand(Texture source, Rect rect, bool screenAligned, bool flipX)
+        {
+            // Preserve the submitted source before the next render mutates it. Only a matched frame is read back.
+            int slot = timeline.Record(Time.realtimeSinceStartupAsDouble);
+            if (slot < 0) return;
+            ref CommandFrame entry = ref history[slot];
+            int w = Mathf.Min(384, source.width), h = Mathf.Min(384, source.height);
+            if (entry.texture == null || !entry.texture.IsCreated() || entry.texture.width != w || entry.texture.height != h)
+            {
+                if (entry.texture != null) RenderTexture.ReleaseTemporary(entry.texture);
+                entry.texture = null;
+                entry.texture = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
+            }
+            entry.rect = rect;
+            entry.screenAligned = screenAligned;
+            entry.flipX = flipX;
+            Graphics.Blit(source, entry.texture);
+        }
+
+        public ProjectionSampleStatus SampleProjectedCommands(
             BoardDefinition definition,
             VisionCalibration floorCalibration,
             VisionCalibration topCalibration,
+            double receivedAt, double delay,
             out CellProjection floorProjection,
             out CellProjection topProjection)
         {
             floorProjection = null;
             topProjection = null;
-            if (definition == null || floorCalibration == null || !isActiveAndEnabled || !outputEnabled ||
-                gridOnly || ProjectionCaptureGate.IsSuppressed || cameraAlignmentPattern != null)
-                return false;
-
-            bool liveOutput = IsPlayerSecondDisplayActive ||
-                (UnityApp.isEditor && Time.realtimeSinceStartupAsDouble - lastActiveBlitTime < 1.5);
-            if (!liveOutput) return false;
-            if (projectedLight == null) projectedLight = GetComponent<SimulationProjectedLight>();
-            if (projectedLight == null) return false;
-
-            bool boardContent = cropToBoard && projectedLight.CalibrationPattern == null;
-            bool validTransforms = config.TryBuildTransforms(out Homography3x3 screenToBoard, out Homography3x3 boardToSourceUv);
+            if (!outputEnabled) return ProjectionSampleStatus.Inactive;
+            if (!isActiveAndEnabled || gridOnly || showTestGrid || calibrationMode ||
+                ProjectionCaptureGate.IsSuppressed || cameraAlignmentPattern != null)
+                return ProjectionSampleStatus.Unavailable;
+            if (!hasProjected && !IsPlayerSecondDisplayActive && delay == 0)
+                return ProjectionSampleStatus.Inactive; // USB-only session, no projected output yet.
+            int slot = timeline.Match(receivedAt, delay);
+            if (slot < 0 || definition == null || floorCalibration == null ||
+                !config.TryBuildTransforms(out Homography3x3 screenToBoard, out Homography3x3 boardToSourceUv))
+                return ProjectionSampleStatus.Unavailable;
+            CommandFrame entry = history[slot];
+            if (entry.texture == null || !entry.texture.IsCreated() || !TryReadCommandTexture(entry.texture, out Texture2D tex))
+                return ProjectionSampleStatus.Unavailable;
             float gain = (float)config.Gain;
-
-            if (installationPoseEnabled && validTransforms && boardContent &&
-                screenToBoard.TryInvert(out Homography3x3 boardToScreen) &&
-                boardToSourceUv.TryInvert(out Homography3x3 sourceToBoard))
+            if (entry.screenAligned)
             {
-                Texture source = projectedLight.RenderOutputForPhysicalProjector(
-                    installationPose, boardToScreen, boardToSourceUv, sourceToBoard, 512, 512, out bool screenFlipX);
-                if (!TryReadCommandTexture(source, out Texture2D tex)) return false;
-                floorProjection = SampleScreenSpace(definition, floorCalibration, tex, boardToScreen, screenFlipX, gain);
+                if (!installationPoseEnabled || !screenToBoard.TryInvert(out Homography3x3 boardToScreen))
+                    return ProjectionSampleStatus.Unavailable;
+                floorProjection = SampleScreenSpace(definition, floorCalibration, tex, boardToScreen, entry.flipX, gain);
                 Homography3x3 topToScreen = installationPose.SurfaceToScreen(boardToScreen, Homography3x3.Identity, 1);
-                topProjection = SampleScreenSpace(definition, topCalibration ?? floorCalibration, tex, topToScreen, screenFlipX, gain);
-                return true;
+                topProjection = SampleScreenSpace(definition, topCalibration ?? floorCalibration, tex, topToScreen, entry.flipX, gain);
+                return ProjectionSampleStatus.Matched;
             }
-
-            Texture flatSource = projectedLight.RenderOutputForExternalDisplay();
-            if (!TryReadCommandTexture(flatSource, out Texture2D flatTex)) return false;
-            Rect sourceRect = boardContent && projectedLight.TryGetBoardUvRect(out Rect rect) ? rect : new Rect(0, 0, 1, 1);
-            floorProjection = SampleBoardSpace(definition, floorCalibration, flatTex,
-                validTransforms ? boardToSourceUv : Homography3x3.Identity, sourceRect, gain);
+            floorProjection = SampleBoardSpace(definition, floorCalibration, tex, boardToSourceUv, entry.rect, gain);
             topProjection = floorProjection;
-            return true;
+            return ProjectionSampleStatus.Matched;
         }
 
-        private bool TryReadCommandTexture(Texture source, out Texture2D target)
+        private bool TryReadCommandTexture(RenderTexture source, out Texture2D target)
         {
             target = null;
             if (source == null || source.width < 1 || source.height < 1) return false;
@@ -689,25 +742,16 @@ namespace Brick2Life.Feedback
                 };
             }
             RenderTexture previous = RenderTexture.active;
-            RenderTexture temporary = null;
             try
             {
-                if (source is RenderTexture rt) RenderTexture.active = rt;
-                else
-                {
-                    temporary = RenderTexture.GetTemporary(source.width, source.height, 0);
-                    Graphics.Blit(source, temporary);
-                    RenderTexture.active = temporary;
-                }
+                RenderTexture.active = source;
                 commandReadback.ReadPixels(new Rect(0, 0, source.width, source.height), 0, 0);
-                commandReadback.Apply(false, false);
                 target = commandReadback;
                 return true;
             }
             finally
             {
                 RenderTexture.active = previous;
-                if (temporary != null) RenderTexture.ReleaseTemporary(temporary);
             }
         }
 
@@ -799,6 +843,10 @@ namespace Brick2Life.Feedback
 
         private static double LinearizeCommand(float value) => Math.Pow(Mathf.Clamp01(value), 2.2);
 
-        private void NotifyChanged() => Changed?.Invoke();
+        private void NotifyChanged()
+        {
+            timeline.Clear();
+            Changed?.Invoke();
+        }
     }
 }

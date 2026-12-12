@@ -236,6 +236,8 @@ public static class GeneratedDefenseRoundChecks
                 "Retained route was assigned to a different entrance.");
         var overlay = controller.GetComponent<SimulationBattleOverlay>();
         Check(overlay != null && overlay.RouteProjectionVisible, "Blocked-layout fallback hid the usable old route projection.");
+        Check(overlay.MarksRoot.GetComponentsInChildren<MeshRenderer>().Count(r => r.name == "BattleRouteWarning") == round.Spawns.Count,
+            "Surrounding the core must flag every blocked entrance on the projection.");
         using (var preview = new SimulationProjectionPreview(board.Palette))
         {
             preview.UpdateScene(adapter.Feedback.Level, adapter.Projection, controller.View, false);
@@ -267,6 +269,8 @@ public static class GeneratedDefenseRoundChecks
         yield return null;
         Check(!controller.State.UsingPreviousRoutes && !controller.State.WaitingForLayout && controller.State.Paused,
             "Reopened route did not clear fallback or lost user pause.");
+        Check(!overlay.MarksRoot.GetComponentsInChildren<MeshRenderer>().Any(r => r.name == "BattleRouteWarning"),
+            "Restoring a route must remove the warning rings even during manual pause.");
         controller.StepManual(1);
         Check(Math.Abs(controller.State.Elapsed - pausedTime) < 1e-8, "Repair overrode explicit pause.");
         Check(ReferenceEquals(battle, controller.Battle) && controller.Round == round && controller.Spawns.SequenceEqual(round.Spawns),

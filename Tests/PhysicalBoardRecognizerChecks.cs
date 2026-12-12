@@ -27,6 +27,7 @@ internal static class PhysicalBoardRecognizerChecks
         CheckContaminatedEmptyScanAutoRepair(Check);
         CheckRedBrickNeighborShadowsAndBounce(Check);
         CheckProjectionLatencyBlurAndClippedEffects(Check);
+        CheckProjectionTimeline(Check);
         CheckObservationFilterTemporalStability(Check);
         CheckGlossyBrickUnderBrightRingAndRedBounce(Check);
         Console.WriteLine($"PHYSICAL_BOARD_RECOGNIZER_CHECKS_PASSED: {assertions} assertions.");
@@ -627,6 +628,29 @@ internal static class PhysicalBoardRecognizerChecks
             "Lagged green projection ring on empty cell must NOT hallucinate green brick, got: " + obs.Cells[25].State.Occupancy + " " + obs.Cells[25].State.ColorId);
     }
 
+    private static void CheckProjectionTimeline(Action<bool, string> check)
+    {
+        var trace = new[] { (.02, 40d), (.04, 145d), (.06, 42d), (.08, 110d), (.10, 160d) };
+        check(ProjectionTimeline.EstimateDelay(40, 160, trace) == .08, "Ignore one-frame brightness glitches.");
+        check(ProjectionTimeline.EstimateDelay(40, 45, trace) == 0, "Weak contrast cannot calibrate timing.");
+        check(ProjectionTimeline.EstimateDelay(40, 160, new[] { (.2, 150d), (.22, 150d) }) == 0,
+            "A late first frame must not be treated as the delay.");
+        var timeline = new ProjectionTimeline();
+        check(timeline.Match(1, 0) < 0, "No fallback to missing command history.");
+        int first = timeline.Record(1);
+        check(timeline.Record(1.004) < 0, "High refresh rate must not exhaust the buffer.");
+        int second = timeline.Record(1.04);
+        check(timeline.Match(1.085, .08) == first, "Latency must select the earlier submitted frame.");
+        check(timeline.Match(1.04, 0) == second && timeline.Match(1.03, .04) < 0, "Never take a future command.");
+        check(timeline.Match(1.3, .26) < 0, "A stalled projector cannot supply old commands.");
+        timeline.Record(1.35);
+        check(timeline.Match(1.36, .32) < 0, "A break in output invalidates all prior history.");
+        for (int i = 1; i <= 60; ++i) timeline.Record(1.35 + i * .02);
+        check(timeline.Match(2.55, .3) >= 0 && timeline.Match(1.35, 0) < 0, "Ring wrap must keep recent history only.");
+        timeline.Clear();
+        check(timeline.Match(2.55, .3) < 0, "Recalibration must drop all previous commands.");
+    }
+
     private static void CheckObservationFilterTemporalStability(Action<bool, string> check)
     {
         BoardDefinition board = Board();
@@ -673,6 +697,27 @@ internal static class PhysicalBoardRecognizerChecks
         FrameObservation occluded = filter.Filter(MakeObs(12, i => i < 12 ? BoardCell.Unknown : i == 20 ? new BoardCell(Occupancy.Occupied, "green") : Initial(i)));
         check(occluded.Cells[0].State.Occupancy == Occupancy.Unknown && occluded.Cells[10].State.Occupancy == Occupancy.Unknown,
             "Wide board occlusion must pass Unknown through.");
+        check(filter.OcclusionSuspected && filter.HasPendingChanges, "Occlusion must prevent a fresh confirmation.");
+        FrameObservation afterHand = filter.Filter(MakeObs(13, i => i == 20 ? new BoardCell(Occupancy.Occupied, "green") : Initial(i)));
+        check(afterHand.Cells[10].State.ColorId == "red" && !filter.HasPendingChanges, "A hand cannot erase the baseline.");
+
+        var interrupted = new PhysicalObservationFilter(stableFlipFrames: 3, baselineFlipFrames: 1);
+        interrupted.Filter(MakeObs(1, Initial));
+        BoardCell Add(int i) => i == 20 ? new BoardCell(Occupancy.Occupied, "green") : Initial(i);
+        interrupted.Filter(MakeObs(2, Add));
+        interrupted.Filter(MakeObs(3, Add));
+        interrupted.Interrupt();
+        check(interrupted.Filter(MakeObs(4, Add)).Cells[20].State.Occupancy == Occupancy.Empty,
+            "An outage must break a candidate streak without losing the baseline.");
+        for (int f = 5; f < 10; f++)
+            check(interrupted.Filter(MakeObs(f, i => i == 10 ? BoardCell.Unknown : Add(i))).Cells[20].State.Occupancy == Occupancy.Empty,
+                "An occluded removal must not commit the other half of a move.");
+        for (int f = 10; f < 18; f++)
+            check(interrupted.Filter(MakeObs(f, i => i < 8 + f % 2 ? new BoardCell(Occupancy.Occupied, "green") : Initial(i)))
+                .Cells[0].State.Occupancy == Occupancy.Empty, "A moving mass of false positive colors must not commit.");
+        for (int f = 18; f < 27; f++)
+            realObs = interrupted.Filter(MakeObs(f, i => i < 8 ? new BoardCell(Occupancy.Occupied, "green") : Initial(i)));
+        check(realObs.Cells[0].State.ColorId == "green" && !interrupted.HasPendingChanges, "A stable bulk edit must recover.");
 
         // Asymmetric Brick -> Empty hysteresis: low-confidence (0.55) empty flicker held for 6 frames without dropping brick
         var asym = new PhysicalObservationFilter(stableFlipFrames: 4, baselineFlipFrames: 1, maxLocalUnknownHoldCells: 4, maxUnknownHoldFrames: 3, brickRemovalFlipFrames: 6);

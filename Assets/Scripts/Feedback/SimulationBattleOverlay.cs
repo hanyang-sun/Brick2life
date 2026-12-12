@@ -36,6 +36,7 @@ namespace Brick2Life.Feedback
 
         private readonly List<Fx> effects = new List<Fx>();
         private readonly List<GameObject> rangeRings = new List<GameObject>();
+        private readonly List<GameObject> warningRings = new List<GameObject>();
         private readonly List<GameObject> towerArrows = new List<GameObject>();
         private readonly List<Vector2> towerAim = new List<Vector2>();
         private readonly List<string> towerIds = new List<string>();
@@ -115,6 +116,7 @@ namespace Brick2Life.Feedback
             foreach (Fx fx in effects) if (fx.Quad != null) Destroy(fx.Quad);
             if (currentLane != null) Destroy(currentLane);
             foreach (GameObject ring in rangeRings) if (ring != null) Destroy(ring);
+            foreach (GameObject ring in warningRings) if (ring != null) Destroy(ring);
             foreach (GameObject arrow in towerArrows) if (arrow != null) Destroy(arrow);
             foreach (GameObject icon in enemyIcons) if (icon != null) Destroy(icon);
             foreach (GameObject bar in enemyBars) if (bar != null) Destroy(bar);
@@ -198,6 +200,7 @@ namespace Brick2Life.Feedback
         private void HideBattleEffects()
         {
             foreach (GameObject ring in rangeRings) if (ring != null) ring.SetActive(false);
+            foreach (GameObject ring in warningRings) if (ring != null) ring.SetActive(false);
             foreach (GameObject arrow in towerArrows) if (arrow != null) arrow.SetActive(false);
             foreach (GameObject bubble in bubbles) bubble.SetActive(false);
             foreach (GameObject face in faces) face.SetActive(false);
@@ -242,6 +245,45 @@ namespace Brick2Life.Feedback
         }
 
         private static Vector3 World(GridPoint cell) => World(cell, 0f);
+
+        private void SyncRouteWarnings(BattleState state)
+        {
+            int used = 0;
+            if (!state.Finished && state.UsingPreviousRoutes)
+            {
+                // DisplayRoutes contains the complete fallback set. Only the candidate knows which entrances failed.
+                BattleLevel candidate = controller.Level;
+                foreach (GridPoint entrance in candidate.Entrances)
+                {
+                    bool reachable = false;
+                    foreach (BattleRoute route in candidate.Routes)
+                        if (route.Spawn.Equals(entrance)) { reachable = true; break; }
+                    if (!reachable) Mark(World(entrance), 0.98f, new Color(1f, .48f, .08f, .95f));
+                }
+            }
+            else if (!state.Finished && state.PendingEnemyReroutes > 0)
+            {
+                foreach (EnemyState enemy in state.Enemies)
+                {
+                    if (!enemy.PendingReroute) continue;
+                    Vector3 position = WorldAt(enemy.X, enemy.Y);
+                    position.y = SurfaceHeight(position.x, position.z);
+                    Mark(position, 0.64f, new Color(.6f, .9f, 1f, .95f));
+                }
+            }
+            for (int i = used; i < warningRings.Count; ++i) warningRings[i].SetActive(false);
+
+            void Mark(Vector3 position, float diameter, Color color)
+            {
+                if (used == warningRings.Count)
+                    warningRings.Add(CreateQuad("BattleRouteWarning", ringMaterial, 1f));
+                GameObject ring = warningRings[used++];
+                ring.transform.position = position;
+                ring.transform.localScale = new Vector3(diameter, diameter, 1f);
+                SetColor(ring, color);
+                ring.SetActive(true);
+            }
+        }
 
         // ---- range rings --------------------------------------------------------------------
         private void SyncRangeRings(BattleState state)
@@ -385,6 +427,7 @@ namespace Brick2Life.Feedback
         private void SyncEnemies(BattleState state)
         {
             if (state == null || enemyMaterial == null) return;
+            SyncRouteWarnings(state);
             int count = state.Enemies.Count;
             EnsureEnemyPool(count);
             int maxHealth = controller != null && controller.Battle != null ? controller.Battle.Plan.EnemyHealth : 1;
@@ -605,6 +648,7 @@ namespace Brick2Life.Feedback
                 case "OctopusArm": renderer.sortingOrder = 3; break;
                 case "OctopusFace": renderer.sortingOrder = 4; break;
                 case "BattleEnemy": renderer.sortingOrder = 6; break;
+                case "BattleRouteWarning": renderer.sortingOrder = 9; break;
                 case "BattleEnemyBar": renderer.sortingOrder = 7; break;
                 case "BattleEnemyFill": renderer.sortingOrder = 8; break;
                 case "BattleBubble": renderer.sortingOrder = 10; break;

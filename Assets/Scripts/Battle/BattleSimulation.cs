@@ -457,7 +457,7 @@ namespace Brick2Life.Battle
                     if (Math.Abs(headingX) + Math.Abs(headingY) > 1e-10) break;
                 }
                 snapshots[i] = new EnemyState(enemy.Id, enemy.X, enemy.Y, enemy.Progress, enemy.Health, enemy.SpawnIndex,
-                    headingX, headingY);
+                    headingX, headingY, enemy.PendingReroute);
             }
             if (!usingPreviousRoutes && !waitingForLayout)
                 routeWarning = pending == 0 ? "" : "道路已更新，" + pending + " 个敌人正脱离新放置积木，脱离后重新寻路。";

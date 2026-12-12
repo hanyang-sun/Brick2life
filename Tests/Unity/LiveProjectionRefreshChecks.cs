@@ -277,6 +277,9 @@ public static class LiveProjectionRefreshChecks
         var status = (UnityEngine.UI.Text)typeof(SimulationBattlePanel)
             .GetField("statusText", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(controller.Panel);
         Check(status.text.Contains("脱离") && !status.text.Contains("布局堵路"), "UI mislabeled local escape as global blockage.");
+        var overlay = controller.GetComponent<SimulationBattleOverlay>();
+        Check(overlay.MarksRoot.GetComponentsInChildren<MeshRenderer>().Count(r => r.name == "BattleRouteWarning") ==
+            controller.State.PendingEnemyReroutes, "Only the enemies leaving new obstacles should be marked.");
         yield return VerifyDisplay(sameBattle, wallCell, GameRole.Wall, 1, "local-overlap wall");
         int oldSpawns = controller.State.SpawnedThisWave;
         controller.StepManual(3);
@@ -285,6 +288,8 @@ public static class LiveProjectionRefreshChecks
             controller.State.PendingEnemyReroutes == 0 && !controller.State.UsingPreviousRoutes,
             "Old enemies did not reconnect while new enemies kept spawning.");
         Check(!status.text.Contains("正脱离") && !status.text.Contains("布局堵路"), "UI kept an obsolete escape warning.");
+        Check(!overlay.MarksRoot.GetComponentsInChildren<MeshRenderer>().Any(r => r.name == "BattleRouteWarning"),
+            "Projection kept an obsolete escape warning.");
         Check(controller.State.Enemies.Where(enemy => enemy.Id > oldSpawns).All(enemy =>
             !controller.Level.CellAt((int)Math.Floor(enemy.X), (int)Math.Floor(enemy.Y)).Blocked),
             "New enemies in Unity continued into the wall on the old route.");

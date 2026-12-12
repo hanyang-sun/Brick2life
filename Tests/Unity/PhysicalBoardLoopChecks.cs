@@ -315,11 +315,15 @@ public static class PhysicalBoardLoopChecks
             colors[0] = new Color32(170, 40, 40, 255);
             colors[1] = new Color32(40, 170, 40, 255);
             Measure(0.35);
+            Set(rig, "delaySeconds", 0.08);
+            Set(rig, "delayDisplay", 1);
             SaveColors();
             Set(rig, "photometricBlack", null);
             Set(rig, "photometricWhite", null);
             Invoke("RestoreCameraSettings");
             Check(camera.SpatialProfile?.WhiteCommandLevel == 0.35, "An unchanged setup must reload its measured profile.");
+            Check(camera.ProjectionDelay == 0.08 && camera.CalibratedDisplay == 1,
+                "Delay must follow the saved camera and display calibration.");
             // Leave a matching standalone table behind, as an upgrade from the old format would.
             PlayerPrefs.SetString(legacyKey, PlayerPrefs.GetString(cameraKey));
             PlayerPrefs.SetString(reviewKey, "{\"device\":\"TestCamera\",\"geometryChanged\":false}");
@@ -330,6 +334,8 @@ public static class PhysicalBoardLoopChecks
             Invoke("RestoreCameraSettings");
             Check(camera.SpatialProfile?.WhiteCommandLevel == 1.0,
                 "Reopening must not bring back the old black and white measurements.");
+            Check(camera.ProjectionDelay == 0, "Changing the driver invalidates the previous delay.");
+            VerifyProjectionGaps(camera, monitor);
             Measure(0.42);
             SaveColors();
             Invoke("RestoreCameraSettings");
@@ -349,6 +355,76 @@ public static class PhysicalBoardLoopChecks
             PlayerPrefs.DeleteKey(reviewKey);
             PlayerPrefs.DeleteKey(legacyKey);
             PlayerPrefs.Save();
+        }
+    }
+
+    private static void VerifyProjectionGaps(PhysicalBoardCamera camera, SimulationVisionMonitor monitor)
+    {
+        var output = Object.FindFirstObjectByType<SimulationRealProjectorOutput>();
+        var rt = RenderTexture.GetTemporary(256, 256);
+        bool wasEnabled = output.OutputEnabled;
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        void Set(string name, object value) => typeof(PhysicalBoardCamera).GetField(name, flags).SetValue(camera, value);
+        var empty = new RgbImage(640, 480, Enumerable.Repeat((byte)130, 640 * 480 * 3).ToArray());
+        void Analyze(RgbImage image = null)
+        {
+            long next = camera.FrameSequence + 1;
+            Set("<FrameSequence>k__BackingField", next);
+            Set("lastFrameAt", Time.realtimeSinceStartupAsDouble);
+            Set("capturedAt", DateTimeOffset.UtcNow);
+            Set("decodedSequence", next);
+            Set("image", image ?? empty);
+            monitor.AnalyzeOnce();
+        }
+        try
+        {
+            output.OutputEnabled = true;
+            output.BlitWarpedOutput(rt, 256, 256);
+            double now = Time.realtimeSinceStartupAsDouble;
+            ProjectionSampleStatus Sample(double t) => output.SampleProjectedCommands(monitor.Session.Definition,
+                camera.Calibration, camera.TopCalibration, t, 0, out _, out _);
+            Check(Sample(now) == ProjectionSampleStatus.Matched, "Physical blit must supply a real command snapshot.");
+            Check(Sample(now + 1) == ProjectionSampleStatus.Unavailable, "Output loss must not look like a dark scene.");
+            camera.SetProjectionTiming(0.08, output.TargetDisplayIndex + 1);
+            Analyze();
+            Check(monitor.PhysicalHoldReason?.Contains("屏幕") == true, "Moving to another display invalidates measured timing.");
+            camera.SetProjectionTiming(0, -1);
+            output.OutputEnabled = false;
+            Check(Sample(now) == ProjectionSampleStatus.Inactive, "Intentional projector shutdown permits USB-only use.");
+            for (int i = 0; i < 5; ++i) Analyze();
+            var before = monitor.Session.LastConfirmedObservation;
+            Check(before != null, "Clean USB-only images must confirm.");
+            long requested = monitor.RequestFreshConfirmation();
+            Analyze();
+            Analyze();
+            output.OutputEnabled = true;
+            for (int i = 0; i < 4; ++i) Analyze();
+            Check(!monitor.HasConfirmed(requested) && monitor.PhysicalHoldReason != null &&
+                ReferenceEquals(before, monitor.Session.LastConfirmedObservation),
+                "An enabled projector without frames cannot refresh a board or unlock start.");
+            output.OutputEnabled = false;
+            Analyze();
+            Analyze();
+            Check(!monitor.HasConfirmed(requested), "The two frames before loss must not count toward recovery.");
+            Analyze();
+            Check(monitor.HasConfirmed(requested), "Three clean post-recovery frames must confirm.");
+            requested = monitor.RequestFreshConfirmation();
+            var clipped = new RgbImage(640, 480, Enumerable.Repeat((byte)255, 640 * 480 * 3).ToArray());
+            for (int i = 0; i < 6; i++) Analyze(clipped);
+            Check(!monitor.HasConfirmed(requested) && monitor.PhysicalHoldReason != null,
+                "A clipped board must never count as new evidence of an empty layout.");
+            Analyze();
+            Analyze();
+            Analyze();
+            Check(monitor.HasConfirmed(requested), "After occlusion a clean board can confirm without resetting the session.");
+            Set("lastFrameAt", Time.realtimeSinceStartupAsDouble - 1);
+            Check(!camera.Ready, "A frozen stream is unavailable even while preview retains its last frame.");
+            Set("lastFrameAt", Time.realtimeSinceStartupAsDouble);
+        }
+        finally
+        {
+            output.OutputEnabled = wasEnabled;
+            RenderTexture.ReleaseTemporary(rt);
         }
     }
 

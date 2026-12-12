@@ -25,8 +25,20 @@ namespace Brick2Life.Vision
         private BoardCell[] lastRemovedBrick;
         private int[] framesSinceRemoval;
         private bool[] oscillationGuarded;
+        private BoardCell[] largeChange;
+        private int largeChangeStreak;
 
         public bool HasPendingChanges { get; private set; }
+        public bool OcclusionSuspected { get; private set; }
+
+        // A missing frame breaks consecutive evidence but must not erase the committed board.
+        public void Interrupt()
+        {
+            ClearCandidates();
+            largeChange = null;
+            largeChangeStreak = 0;
+            HasPendingChanges = OcclusionSuspected = false;
+        }
 
         public PhysicalObservationFilter(
             int stableFlipFrames = 4,
@@ -49,6 +61,7 @@ namespace Brick2Life.Vision
 
         public void Reset()
         {
+            Interrupt();
             definition = null;
             committed = null;
             committedConfidence = null;
@@ -67,20 +80,32 @@ namespace Brick2Life.Vision
             if (raw == null) throw new ArgumentNullException(nameof(raw));
             if (!raw.Accepted || raw.Cells.Count != raw.Definition.CellCount)
             {
-                ClearCandidates();
-                HasPendingChanges = false;
+                Interrupt();
                 return raw;
             }
 
             EnsureInitialized(raw.Definition);
             int count = raw.Cells.Count;
-            int unknownCount = 0;
+            int unknownCount = 0, changes = 0;
             for (int i = 0; i < count; i++)
-                if (!raw.Cells[i].State.IsKnown) unknownCount++;
+            {
+                BoardCell cell = raw.Cells[i].State;
+                if (!cell.IsKnown) unknownCount++;
+                else if (committed[i].IsKnown && !cell.SameContent(committed[i])) changes++;
+            }
 
-            bool boardOccluded = unknownCount > maxLocalUnknownHoldCells;
+            // Freeze the entire board, including confidently misclassified cells beside an occlusion.
+            // A genuine bulk edit can still pass once its full layout stops moving.
+            bool moving = WaitForLargeChange(raw, unknownCount == 0 && changes > maxLocalUnknownHoldCells);
+            OcclusionSuspected = unknownCount > maxLocalUnknownHoldCells || moving;
+            if (OcclusionSuspected)
+            {
+                ClearCandidates();
+                HasPendingChanges = true;
+                if (unknownCount > 0) return raw;
+            }
             var filtered = new ObservedCell[count];
-            bool pending = boardOccluded;
+            bool pending = unknownCount > 0 || moving;
 
             for (int i = 0; i < count; i++)
             {
@@ -105,7 +130,7 @@ namespace Brick2Life.Vision
                 {
                     candidateState[i] = null;
                     candidateStreak[i] = 0;
-                    if (current.IsKnown && !boardOccluded && unknownHold[i] < maxUnknownHoldFrames)
+                    if (current.IsKnown && unknownHold[i] < maxUnknownHoldFrames)
                     {
                         unknownHold[i]++;
                         pending = true;
@@ -113,18 +138,16 @@ namespace Brick2Life.Vision
                     }
                     else
                     {
-                        committed[i] = BoardCell.Unknown;
-                        committedConfidence[i] = 0;
-                        unknownHold[i] = 0;
+                        // Expose the unknown after the grace period without weakening removal hysteresis.
                         filtered[i] = rawCell;
                     }
                     continue;
                 }
 
                 unknownHold[i] = 0;
-                if (boardOccluded)
+                if (unknownCount > 0 || moving)
                 {
-                    // Do not accumulate transitions while large regions of the board are occluded.
+                    // Even a small unknown region can hide the other end of a move.
                     candidateState[i] = null;
                     candidateStreak[i] = 0;
                     filtered[i] = current.IsKnown ? new ObservedCell(current, committedConfidence[i]) : rawCell;
@@ -197,10 +220,29 @@ namespace Brick2Life.Vision
                 filtered);
         }
 
+        private bool WaitForLargeChange(FrameObservation raw, bool large)
+        {
+            if (!large)
+            {
+                largeChange = null;
+                largeChangeStreak = 0;
+                return false;
+            }
+            if (largeChange == null) largeChange = new BoardCell[raw.Cells.Count];
+            for (int i = 0; i < largeChange.Length; ++i)
+            {
+                BoardCell cell = raw.Cells[i].State;
+                if (largeChange[i] == null || !cell.SameContent(largeChange[i])) largeChangeStreak = 0;
+                largeChange[i] = cell;
+            }
+            return ++largeChangeStreak < stableFlipFrames;
+        }
+
         private void EnsureInitialized(BoardDefinition nextDefinition)
         {
             if (definition != null && definition.IsCompatible(nextDefinition) && committed != null)
                 return;
+            Interrupt();
             definition = nextDefinition;
             int n = nextDefinition.CellCount;
             committed = new BoardCell[n];

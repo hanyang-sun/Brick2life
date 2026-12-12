@@ -18,6 +18,9 @@ namespace Brick2Life.Simulation
 
     public interface IProjectedPhysicalBoardCamera : IPhysicalBoardCamera
     {
+        double LatestFrameAt { get; }
+        double ProjectionDelay { get; }
+        int CalibratedDisplay { get; }
         VisionCalibration TopCalibration { get; }
         SpatialPhotometricProfile SpatialProfile { get; }
         GridSample[][] FloorSamples { get; }
@@ -42,6 +45,8 @@ namespace Brick2Life.Simulation
         private int rawWidth, rawHeight, rotation;
         private bool mirrored;
         private bool formatChanged;
+        private int requestedWidth, requestedHeight, requestedFps;
+        private double retryAt;
         private DateTimeOffset capturedAt;
         private GridSample[][] samples;
         private GridSample[][] topSamples;
@@ -51,6 +56,13 @@ namespace Brick2Life.Simulation
         public int Height => rotation == 90 || rotation == 270 ? rawWidth : rawHeight;
         public long FrameSequence { get; private set; }
         public double LatestFrameAt => lastFrameAt;
+        public double ProjectionDelay { get; private set; }
+        public int CalibratedDisplay { get; private set; } = -1;
+        public void SetProjectionTiming(double delay, int display)
+        {
+            ProjectionDelay = delay;
+            CalibratedDisplay = display;
+        }
         public int Rotation => rotation;
         public bool Mirrored => mirrored;
         public bool HasLiveFrame => FrameSequence != 0 && Time.realtimeSinceStartupAsDouble - lastFrameAt < 2;
@@ -61,7 +73,10 @@ namespace Brick2Life.Simulation
         public BoardPlaneMap BoardMap { get; private set; }
         public GridSample[][] FloorSamples => samples;
         public GridSample[][] TopSamples => topSamples ?? samples;
-        public bool Ready => Calibration != null && !formatChanged && HasLiveFrame;
+        public bool Ready => Calibration != null && !formatChanged && HasLiveFrame &&
+            Time.realtimeSinceStartupAsDouble - lastFrameAt < 0.5;
+        public bool FormatChanged => formatChanged;
+        public bool Reconnecting { get; private set; }
 
         public void Start(string deviceName, int width, int height, int fps)
         {
@@ -69,14 +84,43 @@ namespace Brick2Life.Simulation
             if (!WebCamTexture.devices.Any(device => device.name == deviceName))
                 throw new InvalidOperationException("未找到指定的 USB 摄像头：" + deviceName);
             DeviceName = deviceName;
+            requestedWidth = width;
+            requestedHeight = height;
+            requestedFps = fps;
+            retryAt = Time.realtimeSinceStartupAsDouble + 5;
             webcam = new WebCamTexture(deviceName, width, height, fps);
             webcam.Play();
         }
 
+        private void RetryStream(double now)
+        {
+            if (DeviceName == null || now < retryAt) return;
+            retryAt = now + 3;
+            Reconnecting = true;
+            try
+            {
+                CloseStream();
+                if (!WebCamTexture.devices.Any(device => device.name == DeviceName)) return;
+                webcam = new WebCamTexture(DeviceName, requestedWidth, requestedHeight, requestedFps);
+                webcam.Play();
+            }
+            catch (Exception error)
+            {
+                Debug.LogWarning("USB 相机重连失败，将重试：" + error.Message);
+            }
+        }
+
         public void Poll()
         {
+            double now = Time.realtimeSinceStartupAsDouble;
             if (webcam == null || !webcam.didUpdateThisFrame ||
-                webcam.width < 32 || webcam.height < 32) return;
+                webcam.width < 32 || webcam.height < 32)
+            {
+                RetryStream(now);
+                return;
+            }
+            retryAt = now + 2;
+            Reconnecting = false;
             int angle = webcam.videoRotationAngle;
             bool mirror = webcam.videoVerticallyMirrored;
             if (Calibration != null && (rawWidth != webcam.width || rawHeight != webcam.height ||
@@ -85,7 +129,6 @@ namespace Brick2Life.Simulation
             rawHeight = webcam.height;
             rotation = angle;
             mirrored = mirror;
-            double now = Time.realtimeSinceStartupAsDouble;
             if (FrameSequence == 0 || now - lastFrameAt >= 2)
             {
                 rateStartAt = now;
@@ -344,10 +387,20 @@ namespace Brick2Life.Simulation
             return true;
         }
 
+        private void CloseStream()
+        {
+            if (webcam == null) return;
+            var previous = webcam;
+            webcam = null;
+            try { previous.Stop(); }
+            finally { UnityEngine.Object.Destroy(previous); }
+        }
+
         public void Dispose()
         {
-            if (webcam != null) { webcam.Stop(); UnityEngine.Object.Destroy(webcam); }
-            webcam = null; image = null; Calibration = null; TopCalibration = null; SpatialProfile = null;
+            CloseStream();
+            Reconnecting = false;
+            image = null; Calibration = null; TopCalibration = null; SpatialProfile = null;
             samples = null; topSamples = null;
             pixels = null; uprightPixels = null; rgb = null;
             FrameSequence = readSequence = decodedSequence = consumedSequence = rateStartSequence = 0;
@@ -356,6 +409,7 @@ namespace Brick2Life.Simulation
             rawWidth = rawHeight = rotation = 0;
             mirrored = formatChanged = false;
             DeviceName = null;
+            SetProjectionTiming(0, -1);
         }
     }
 }

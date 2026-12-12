@@ -73,12 +73,20 @@ namespace Brick2Life.Simulation
         public RgbImage LastRecognitionImage { get; private set; }
 
         public void UseProjectedLight(IProjectionObservationSource source) => projectedLight = source;
-        public void UseRealProjector(IRealProjectorCommandSource source) => realProjector = source;
+        public string PhysicalHoldReason { get; private set; }
+        public void UseRealProjector(IRealProjectorCommandSource source)
+        {
+            if (realProjector != source) realProjector?.TrackCamera(false);
+            realProjector = source;
+            realProjector?.TrackCamera(physicalCamera is IProjectedPhysicalBoardCamera);
+        }
         public void UseMeasuredProfile(PhotometricProfile profile) => measuredProfile = profile ?? throw new ArgumentNullException(nameof(profile));
 
         public void UsePhysicalCamera(IPhysicalBoardCamera source)
         {
             physicalCamera = source;
+            realProjector?.TrackCamera(source is IProjectedPhysicalBoardCamera);
+            PhysicalHoldReason = null;
             Rebuild();
             RefreshSamplingMode();
             if (titleText != null) Publish(null, null);
@@ -98,7 +106,9 @@ namespace Brick2Life.Simulation
         private void RefreshSamplingMode()
         {
             if (samplingModeLabel != null)
-                samplingModeLabel.text = physicalCamera != null ? "USB 相机 · 实时识别" : CompensatingProjection ? "连续识别 · F8" : "暂停识别 · F8";
+                samplingModeLabel.text = physicalCamera != null
+                    ? (PhysicalHoldReason == null ? "USB 相机 · 实时识别" : "USB 相机 · 等待确认")
+                    : CompensatingProjection ? "连续识别 · F8" : "暂停识别 · F8";
         }
         public void SetRecognitionPaused(bool paused)
         {
@@ -127,6 +137,11 @@ namespace Brick2Life.Simulation
         public long RequestFreshConfirmation()
         {
             physicalCamera?.RequireFreshFrame();
+            if (physicalCamera != null)
+            {
+                physicalFilter?.Interrupt();
+                tracker.DiscardCandidate();
+            }
             requestedCaptureSequence = captureSequence + requiredFrames;
             samplingCadence?.RequestFast(Time.realtimeSinceStartupAsDouble);
             return requestedCaptureSequence;
@@ -141,6 +156,11 @@ namespace Brick2Life.Simulation
             {
                 bool wasAutomatic = automatic;
                 automatic = value;
+                if (wasAutomatic && !automatic && physicalCamera != null)
+                {
+                    physicalFilter?.Interrupt();
+                    tracker?.DiscardCandidate();
+                }
                 if (!automatic) SetRecognitionPaused(false);
                 if (automatic && !wasAutomatic) samplingCadence?.RequestFast(Time.realtimeSinceStartupAsDouble);
             }
@@ -269,6 +289,8 @@ namespace Brick2Life.Simulation
             {
                 SetRecognitionPaused(false); RefreshSamplingConfiguration(); SamplingModeChanged?.Invoke();
             }
+            if (physicalCamera != null && physicalCamera.Calibration != null && !physicalCamera.Ready)
+                HoldPhysical("相机画面中断或格式已变，保留已确认布局。");
             if (!Automatic || board == null || !board.IsInitialized || samplingCadence == null || calibration == null || !CanCapture)
             { SetRecognitionPaused(false); return; }
             // Pause mode has no capture loop while projection is displayed.
@@ -283,6 +305,7 @@ namespace Brick2Life.Simulation
             }
             catch (Exception error)
             {
+                if (physicalCamera != null) HoldPhysical("实体采样异常，等待新画面。");
                 SetRecognitionPaused(false);
                 samplingCadence?.Observe(Time.realtimeSinceStartupAsDouble, false, false);
                 LastError = error.Message;
@@ -299,6 +322,15 @@ namespace Brick2Life.Simulation
             SetRecognitionPaused(false);
         }
 
+        private void HoldPhysical(string reason, bool interrupt = true)
+        {
+            if (interrupt) physicalFilter?.Interrupt();
+            tracker?.DiscardCandidate();
+            PhysicalHoldReason = reason;
+            report = reason;
+            if (titleText != null) titleText.text = reason;
+        }
+
         public void AnalyzeOnce()
         {
             if (board == null || !board.IsInitialized || capture == null || calibration == null)
@@ -306,19 +338,31 @@ namespace Brick2Life.Simulation
             if (physicalCamera != null)
             {
                 if (!physicalCamera.TryCapture(out RgbImage frame, out GridSample[][] grid, out DateTimeOffset timestamp)) return;
-                captureSequence++;
                 LastRecognitionImage = frame;
                 FrameObservation observation;
                 if (physicalCamera is IProjectedPhysicalBoardCamera projectedCamera && projectedCamera.SpatialProfile != null)
                 {
                     CellProjection floorProjection = null;
                     CellProjection topProjection = null;
-                    realProjector?.TrySampleProjectedCommands(
+                    if (projectedCamera.ProjectionDelay > 0 && (realProjector == null ||
+                        (realProjector.OutputEnabled && realProjector.TargetDisplayIndex != projectedCamera.CalibratedDisplay)))
+                    {
+                        HoldPhysical("投影屏幕已变，请恢复原屏幕或重做投影光度校准。");
+                        return;
+                    }
+                    ProjectionSampleStatus status = realProjector?.SampleProjectedCommands(
                         board.Definition,
                         calibration,
                         projectedCamera.TopCalibration ?? calibration,
+                        projectedCamera.LatestFrameAt, projectedCamera.ProjectionDelay,
                         out floorProjection,
-                        out topProjection);
+                        out topProjection) ?? ProjectionSampleStatus.Inactive;
+                    if (status == ProjectionSampleStatus.Unavailable ||
+                        (status == ProjectionSampleStatus.Matched && (floorProjection == null || topProjection == null)))
+                    {
+                        HoldPhysical("等待匹配的投影画面，请检查输出或关闭校准网格。");
+                        return;
+                    }
                     observation = PhysicalBoardRecognizer.Recognize(
                         board.Definition,
                         frame,
@@ -336,6 +380,14 @@ namespace Brick2Life.Simulation
                         "pending", "pending", 0, timestamp);
                 }
                 if (physicalFilter != null) observation = physicalFilter.Filter(observation);
+                if (physicalFilter != null && physicalFilter.HasPendingChanges)
+                {
+                    HoldPhysical(physicalFilter.OcclusionSuspected ? "棋盘大范围变化，请移开手并保持稳定。" : "等待积木布局稳定。", false);
+                    samplingCadence.Observe(Time.realtimeSinceStartupAsDouble, false, true);
+                    return;
+                }
+                PhysicalHoldReason = null;
+                captureSequence++;
                 ApplyObservation(observation, null);
                 return;
             }
@@ -402,10 +454,9 @@ namespace Brick2Life.Simulation
                 if (applied != null) applied(update);
             }
             LastError = null;
-            bool hasPendingPhysical = physicalFilter != null && physicalFilter.HasPendingChanges;
             samplingCadence.Observe(Time.realtimeSinceStartupAsDouble,
-                step.Confirmable && confirmedCaptureSequence >= requestedCaptureSequence && !hasPendingPhysical,
-                observation.Accepted && (step.Streak > 0 || (physicalCamera != null && (hasPendingPhysical || !step.Confirmable))));
+                step.Confirmable && confirmedCaptureSequence >= requestedCaptureSequence,
+                observation.Accepted && (step.Streak > 0 || (physicalCamera != null && !step.Confirmable)));
             Publish(observation, step);
         }
 

@@ -1,5 +1,6 @@
 #if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
 using System;
+using System.Collections.Generic;
 using Brick2Life.Core;
 using Brick2Life.Simulation;
 using Brick2Life.Vision;
@@ -29,6 +30,9 @@ namespace Brick2Life.Feedback
         private int capturedFrames;
         private long lastSampledSequence;
         private double phaseStartedAt;
+        private readonly List<(double time, double level)> rise = new List<(double, double)>();
+        public double DelaySeconds { get; private set; }
+        public int TargetDisplay => targetDisplay;
 
         public RgbColor[] TableBlack { get; private set; }
         public RgbColor[] TableWhite { get; private set; }
@@ -91,12 +95,15 @@ namespace Brick2Life.Feedback
                     ? "没有投出光度参考图，请在扩展屏或真实投影窗口打开投影画面。"
                     : "等待相机新帧超时，请检查 USB 相机预览。";
 
-            if (camera.FrameSequence <= lastSampledSequence || camera.LatestFrameAt - shownAt < SettleSeconds)
+            double elapsed = camera.LatestFrameAt - shownAt;
+            if (camera.FrameSequence <= lastSampledSequence || elapsed <= 0 || (phase == 0 && elapsed < SettleSeconds))
                 return null;
             if (!camera.TrySampleBoardCells(definition, floorSamples, out RgbColor[] medians))
                 return null;
 
             lastSampledSequence = camera.FrameSequence;
+            if (phase == 1) rise.Add((elapsed, Brightness(medians)));
+            if (elapsed < SettleSeconds) return null;
             int[] accR = phase == 0 ? blackR : whiteR;
             int[] accG = phase == 0 ? blackG : whiteG;
             int[] accB = phase == 0 ? blackB : whiteB;
@@ -130,8 +137,16 @@ namespace Brick2Life.Feedback
                     (byte)(whiteG[i] / FramesPerPhase),
                     (byte)(whiteB[i] / FramesPerPhase));
             }
+            DelaySeconds = ProjectionTimeline.EstimateDelay(Brightness(TableBlack), Brightness(TableWhite), rise);
             Completed = true;
             return "已完成 100 格黑白投影光度采集。";
+        }
+
+        private static double Brightness(RgbColor[] cells)
+        {
+            double total = 0;
+            foreach (var c in cells) total += c.R + c.G + c.B;
+            return total / (3 * cells.Length);
         }
 
         private void ShowPhase()
